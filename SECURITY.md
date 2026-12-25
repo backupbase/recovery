@@ -12,6 +12,18 @@ We confirm that we received your report, keep you informed while we fix it, and 
 
 Fixes go into the latest release. Older releases keep working for restores, since the format does not change under them; upgrade to get fixes.
 
+## Checking a download
+
+Every release from 0.1.4 on holds `SHA256SUMS` with two signatures, made on the release computer and not by GitHub:
+
+1. `minisign -Vm SHA256SUMS -p backupbase-release.pub` checks `SHA256SUMS.minisig` (Ed25519).
+2. `openssl pkeyutl -verify -pubin -inkey backupbase-release-mldsa87.pem -rawin -in SHA256SUMS -sigfile SHA256SUMS.mldsa87.sig` checks the second signature (ML-DSA-87, FIPS 204). It needs OpenSSL 3.5 or newer.
+3. `shasum -a 256 -c SHA256SUMS --ignore-missing` (macOS) or `sha256sum -c SHA256SUMS --ignore-missing` (Linux) checks your file against the list.
+
+The second signature is a post-quantum one next to the classical one. A release is right only when both are; if either check fails, do not use the download and tell us.
+
+Take both public keys, [backupbase-release.pub](backupbase-release.pub) and [backupbase-release-mldsa87.pem](backupbase-release-mldsa87.pem), from this repository. They are also on backupbase.org, but the website cannot change the copies here. The README has the same steps in more detail, also for Windows.
+
 ## What the tool does to stay safe
 
 - It never connects to a network and never writes into the backup folder, into the folder that holds it (the synced "Backup Base" folder), into any folder that holds a `vault.bbv`, or into a folder that holds a backup folder. Target folders are compared by their real path (links resolved; on Windows ignoring case), and a target that does not exist yet is judged by the nearest folder above it that does. With `--keep-both`, a folder already in the target that is one of these (the backed-up folder's name can lead there) is skipped, not written into. It cannot know which other folders a sync app uploads, so the README asks you to restore outside your cloud folder.

@@ -388,11 +388,22 @@ fn create_dirs(p: &Path, made: &mut Vec<PathBuf>) -> io::Result<()> {
     Ok(())
 }
 
+/// Adds to "the archive is not in the backup folder" which older version can be restored now.
+fn name_older(mut e: Error, h: &VaultHeader, keys: &Keys, id: &str) -> Error {
+    if e.kind == Kind::NotFound {
+        e.message.push_str(&match h.older_restorable(keys, id) {
+            Some(old) => format!("\nAn older version, from {}, can be restored now: add --version {old}", text::id_date(&old)),
+            None => "\nNo older version in the folder can be restored now.".to_string(),
+        });
+    }
+    e
+}
+
 pub fn restore(h: &VaultHeader, keys: &Keys, idx: &Index, opts: &Options) -> Result<Report> {
     let names = pathsafe::root_dirs(&idx.roots, WINDOWS);
     let selected = select(idx, &names, &opts.prefixes)?;
     // A missing archive fails before anything is written.
-    let mut cursor = if h.version == 2 && selected.iter().any(|&i| idx.entries[i].stored()) { Some(ArchiveCursor::open(h, keys, idx)?) } else { None };
+    let mut cursor = if h.version == 2 && selected.iter().any(|&i| idx.entries[i].stored()) { Some(ArchiveCursor::open(h, keys, idx).map_err(|e| name_older(e, h, keys, &idx.id))?) } else { None };
     let base = prepare_target(&opts.to, opts.keep_both, &h.dir)?;
     let vault_dir = fs::canonicalize(&h.dir).ok();
     let holder = vault_dir.as_deref().and_then(Path::parent).map(Path::to_path_buf);

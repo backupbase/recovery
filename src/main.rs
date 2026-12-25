@@ -116,7 +116,10 @@ outside your cloud folder: this tool cannot know which folders your sync app
 uploads.
 
 Without --version, when the newest version cannot be read, the newest one
-that can be read is restored, with a warning, and the exit code is 5.
+that can be read is restored, with a warning, and the exit code is 5. When its
+archive is not in the folder yet (the folder may still be syncing), nothing is
+restored, the exit code is 4, and the message names the newest older version
+that can be restored now.
 
 Ctrl+C stops the restore: the file being written is removed, files already
 restored are complete, and the exit code is 130. A second Ctrl+C stops at
@@ -299,7 +302,12 @@ fn cmd_list(a: &Args) -> Result<i32> {
                     ));
                 }
                 Err(e) if e.kind == Kind::Corrupt => unreadable.push(format!("{id}.bbs")),
-                Err(e) => lines.push(format!("    {id}  could not be read: {e}")),
+                Err(e) => {
+                    if e.kind == Kind::NewerFormat {
+                        code = code.max(e.exit_code());
+                    }
+                    lines.push(format!("    {id}  could not be read: {e}"));
+                }
             }
         }
         say!("  Versions:  {} (newest first)", thousands(lines.len() as u64));
@@ -526,7 +534,8 @@ fn cmd_verify(a: &Args) -> Result<i32> {
                 Ok(idx) => targets.push(idx),
                 Err(e) => {
                     say!("Version {id} ({}): its index cannot be read: {e}", text::id_date(id));
-                    code = EXIT_DAMAGED;
+                    // A newer format is not damage.
+                    code = code.max(if e.kind == Kind::NewerFormat { e.exit_code() } else { EXIT_DAMAGED });
                 }
             }
         }

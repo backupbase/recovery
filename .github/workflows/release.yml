@@ -9,8 +9,11 @@
 #        Windows  x86_64, MSVC, static CRT (no VC++ runtime)      backupbase-restore-<version>-windows.exe
 #        Linux    x86_64, musl, fully static                      backupbase-restore-<version>-linux
 #   3. attests each binary's build provenance (Sigstore, visible with `gh attestation verify`),
-#   4. writes SHA256SUMS and publishes the GitHub release with all files at once (the repository
-#      has immutable releases: the release is created as a draft, filled, then published).
+#   4. writes SHA256SUMS and leaves the GitHub release as a DRAFT with all files.
+# The repository has immutable releases (nothing can be added after publishing), so the last part
+# happens on the release computer, where the signing keys are: the files and their attestations are
+# checked, SHA256SUMS is signed twice (SHA256SUMS.minisig and SHA256SUMS.mldsa87.sig), both
+# signatures are added to the draft, and only then is it published.
 #
 # Expects: a Cargo.lock in the repository (builds use --locked) and `backupbase-restore --version`
 # printing the version.
@@ -30,6 +33,9 @@ concurrency:
 env:
   CARGO_TERM_COLOR: always
   BIN: backupbase-restore
+  # The exact compiler, so a rebuild of a tag uses the same one. Raise it with a release, after
+  # the tests passed with it.
+  RUST_VERSION: '1.96.0'
 
 jobs:
   version:
@@ -86,8 +92,8 @@ jobs:
 
       - name: Rust toolchain
         run: |
-          rustup toolchain install stable --profile minimal
-          rustup default stable
+          rustup toolchain install "$RUST_VERSION" --profile minimal
+          rustup default "$RUST_VERSION"
           case "${{ matrix.os }}" in
             macos)   rustup target add aarch64-apple-darwin x86_64-apple-darwin ;;
             windows) rustup target add x86_64-pc-windows-msvc ;;
@@ -201,8 +207,17 @@ jobs:
             echo "sha256sum -c SHA256SUMS --ignore-missing          # Linux"
             echo "shasum -a 256 -c SHA256SUMS --ignore-missing      # macOS"
             echo "Get-FileHash .\\$BIN-$VERSION-windows.exe         # Windows, compare with SHA256SUMS"
-            echo "gh attestation verify <file> --repo $GITHUB_REPOSITORY   # built by this workflow from this tag"
+            echo "gh attestation verify <file> --repo $GITHUB_REPOSITORY --signer-workflow $GITHUB_REPOSITORY/.github/workflows/release.yml --source-ref $GITHUB_REF   # built by this workflow from this tag"
             echo '```'
+            echo
+            echo "SHA256SUMS is signed twice, with the two public keys in this repository: \`SHA256SUMS.minisig\` (Ed25519, minisign) and \`SHA256SUMS.mldsa87.sig\` (ML-DSA-87, a post-quantum signature next to the classical one; needs OpenSSL 3.5 or newer). Both must be right:"
+            echo
+            echo '```'
+            echo "minisign -Vm SHA256SUMS -p backupbase-release.pub"
+            echo "openssl pkeyutl -verify -pubin -inkey backupbase-release-mldsa87.pem -rawin -in SHA256SUMS -sigfile SHA256SUMS.mldsa87.sig"
+            echo '```'
+            echo
+            echo "The README of this repository has the steps."
             echo
             echo "SHA256SUMS:"
             echo
@@ -211,14 +226,12 @@ jobs:
             echo '```'
           } > notes.md
 
-      - name: Publish the release
+      - name: Draft release (signed and published from the release computer)
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           gh release create "$GITHUB_REF_NAME" dist/* \
             --repo "$GITHUB_REPOSITORY" --verify-tag --draft \
             --title "backupbase-restore $VERSION" --notes-file notes.md
-          gh release edit "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --draft=false
-          gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --json tagName,isDraft,isImmutable,assets \
-            --jq '"\(.tagName) draft=\(.isDraft) immutable=\(.isImmutable)", (.assets[] | "  \(.name) \(.size)")' \
-            || gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY"
+          gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --json tagName,isDraft,assets \
+            --jq '"\(.tagName) draft=\(.isDraft)", (.assets[] | "  \(.name) \(.size)")'

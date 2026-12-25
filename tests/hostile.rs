@@ -234,7 +234,7 @@ fn oversized_index_is_refused() {
     c.vault.v1_version(ID1, &[file("a.txt", b"a")]);
     // Newer version: a tiny .bbs that decompresses past 64 MB + 256 x its size.
     let pad = " ".repeat(70 << 20);
-    let v = json!({"v":1,"snapshot_id":ID2,"roots":[{"id":0,"path":"/x","name":"Documents"}],"entries":[],"pad":pad});
+    let v = json!({"v":1,"vault_id":c.vault.id,"snapshot_id":ID2,"roots":[{"id":0,"path":"/x","name":"Documents"}],"entries":[],"pad":pad});
     c.vault.write_index(ID2, &v, true);
     let h = VaultHeader::read(&c.vault.dir).unwrap();
     let keys = h.unlock(PASS).unwrap();
@@ -404,6 +404,116 @@ fn missing_archive() {
     assert_eq!(v.status.code(), Some(5));
 }
 
+/// The newest index has arrived but its archive has not (the folder is still syncing): nothing
+/// is restored, and the message names the newest older version that can be restored now.
+#[test]
+fn missing_archive_names_the_older_version_to_use() {
+    const ID3: &str = "20260927T150000Z-00000003";
+    let c = case(2);
+    for id in [ID1, ID2, ID3] {
+        c.vault.v2_version(id, &[file("a.txt", id.as_bytes())]);
+    }
+    let bba = |id: &str| c.vault.index_dir().join(format!("{id}.bba"));
+    fs::remove_file(bba(ID3)).unwrap();
+    let to = c.root.join("out");
+    let restore = || run(&["restore", s(&c.vault.dir), "--to", s(&to)]);
+    let o = restore();
+    assert_eq!(o.status.code(), Some(4), "{}", stderr(&o));
+    assert!(stderr(&o).contains("still syncing") && stderr(&o).contains(&format!("from 2026-09-26 15:00:00 UTC, can be restored now: add --version {ID2}")), "{}", stderr(&o));
+    // One that is only partly there is not offered.
+    let part = fs::read(bba(ID2)).unwrap();
+    fs::write(bba(ID2), &part[..part.len() - 1]).unwrap();
+    let o = restore();
+    assert_eq!(o.status.code(), Some(4));
+    assert!(stderr(&o).contains(&format!("add --version {ID1}")), "{}", stderr(&o));
+    assert!(!to.exists());
+    let o = run(&["restore", s(&c.vault.dir), "--to", s(&to), "--version", ID1]);
+    assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
+    assert_eq!(fs::read(to.join("Documents/a.txt")).unwrap(), ID1.as_bytes());
+    fs::remove_file(bba(ID1)).unwrap();
+    let o = run(&["restore", s(&c.vault.dir), "--to", s(&c.root.join("out2"))]);
+    assert_eq!(o.status.code(), Some(4));
+    assert!(stderr(&o).contains("No older version in the folder can be restored now.") && !stderr(&o).contains("--version"), "{}", stderr(&o));
+}
+
+/// An index in a newer format is refused with the app version to use, never read as damage and
+/// never guessed at, even when nothing else in it parses.
+#[test]
+fn a_newer_index_is_refused_and_names_the_app() {
+    for version in [1u8, 2] {
+        let c = case(version);
+        let items = [file("a.txt", b"a")];
+        if version == 1 {
+            c.vault.v1_version(ID1, &items);
+        } else {
+            c.vault.v2_version(ID1, &items);
+        }
+        let device = json!({"name":"Mac","os":"macos","app_version":"3.4.0"});
+        let base = json!({"v":2,"vault_id":c.vault.id,"snapshot_id":ID2,"device":device,"roots":[{"id":0,"path":"/x","name":"x"}],"entries":[]});
+        let mut unknown_kind = base.clone();
+        unknown_kind["entries"] = json!([{"r":0,"p":"a","k":"z"}]);
+        let mut other_shape = base.clone();
+        other_shape["roots"] = json!({"0":"/x"});
+        other_shape["entries"] = json!("elsewhere");
+        for v in [base, unknown_kind, other_shape] {
+            c.vault.write_index(ID2, &v, true);
+            let to = c.root.join("out");
+            for args in [vec!["restore", s(&c.vault.dir), "--to", s(&to)], vec!["files", s(&c.vault.dir)], vec!["verify", s(&c.vault.dir)]] {
+                let o = run(&args);
+                assert_eq!(o.status.code(), Some(4), "v{version} {args:?}: {}{}", stdout(&o), stderr(&o));
+                assert!(stderr(&o).contains(&format!("Version {ID2} was made by Backup Base 3.4.0")) && stderr(&o).contains("Restore it with Backup Base 3.4.0 or later"), "{}", stderr(&o));
+            }
+            assert!(!to.exists());
+            for args in [vec!["list", s(&c.vault.dir)], vec!["verify", s(&c.vault.dir), "--all"]] {
+                let o = run(&args);
+                assert_eq!(o.status.code(), Some(4), "v{version} {args:?}: {}", stdout(&o));
+                assert!(stdout(&o).contains("made by Backup Base 3.4.0"), "{}", stdout(&o));
+            }
+        }
+        // The versions before it still restore.
+        let o = run(&["restore", s(&c.vault.dir), "--to", s(&c.root.join("old")), "--version", ID1]);
+        assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
+    }
+}
+
+#[test]
+fn an_index_of_another_backup_is_refused() {
+    let c = case(1);
+    c.vault.v1_version(ID1, &[file("a.txt", b"a")]);
+    for vault_id in [json!("99999999-2222-4333-8444-555555555555"), json!(null)] {
+        let v = json!({"v":1,"vault_id":vault_id,"snapshot_id":ID2,"roots":[{"id":0,"path":"/x","name":"x"}],"entries":[]});
+        c.vault.write_index(ID2, &v, true);
+        let o = run(&["files", s(&c.vault.dir), "--version", ID2]);
+        assert_eq!(o.status.code(), Some(5), "{}", stderr(&o));
+        assert!(stderr(&o).contains("it belongs to another backup"), "{}", stderr(&o));
+        // The latest version is then the newest one of this backup, with a warning.
+        let o = run(&["files", s(&c.vault.dir)]);
+        assert_eq!(o.status.code(), Some(5));
+        assert!(stdout(&o).contains(ID1), "{}", stdout(&o));
+    }
+}
+
+/// Names below a root follow the app's rule (pathsafe.rs has the table for both systems).
+#[test]
+fn names_like_a_drive_letter_or_with_a_leading_backslash() {
+    let c = case(1);
+    c.vault.v1_version(ID1, &[file("W:E report.xlsx", b"x"), file("\\x", b"y"), file("fine.txt", b"fine")]);
+    let to = c.root.join("out");
+    let o = run(&["restore", s(&c.vault.dir), "--to", s(&to)]);
+    if cfg!(windows) {
+        assert_eq!(o.status.code(), Some(6), "{}", stdout(&o));
+        assert!(stdout(&o).contains("Documents/W:E report.xlsx: not restored, its path starts like a drive letter."), "{}", stdout(&o));
+        assert_eq!(tree(&to), vec!["Documents", "Documents/fine.txt"]);
+    } else {
+        // Ordinary names on macOS and Linux: restored, with their contents.
+        assert_eq!(o.status.code(), Some(0), "{}", stdout(&o));
+        assert_eq!(fs::read(to.join("Documents").join("W:E report.xlsx")).unwrap(), b"x");
+        assert_eq!(fs::read(to.join("Documents/\\x")).unwrap(), b"y");
+        assert_eq!(fs::read_dir(to.join("Documents")).unwrap().count(), 3);
+        assert_eq!(fs::read_dir(&to).unwrap().count(), 1, "nothing outside the folder");
+    }
+}
+
 #[test]
 fn several_backups_and_roots() {
     let tmp = tempfile::tempdir().unwrap();
@@ -427,7 +537,7 @@ fn two_roots_with_the_same_name() {
     let c = case(1);
     let (h1, b1) = c.vault.write_blob(b"one");
     let (h2, b2) = c.vault.write_blob(b"two");
-    let v = json!({"v":1,"snapshot_id":ID1,"roots":[{"id":0,"path":"/a/Documents","name":"Documents"},{"id":1,"path":"/b/documents","name":"documents"}],
+    let v = json!({"v":1,"vault_id":c.vault.id,"snapshot_id":ID1,"roots":[{"id":0,"path":"/a/Documents","name":"Documents"},{"id":1,"path":"/b/documents","name":"documents"}],
         "entries":[{"r":0,"p":"","k":"d"},{"r":0,"p":"f.txt","k":"f","s":3,"h":h1,"b":b1},{"r":1,"p":"","k":"d"},{"r":1,"p":"f.txt","k":"f","s":3,"h":h2,"b":b2}]});
     c.vault.write_index(ID1, &v, true);
     let to = c.root.join("out");
@@ -445,7 +555,7 @@ fn root_folders_come_from_the_original_path() {
     let (h1, b1) = c.vault.write_blob(b"ssh");
     let (h2, b2) = c.vault.write_blob(b"plain");
     let (h3, b3) = c.vault.write_blob(b"dot");
-    let v = json!({"v":1,"snapshot_id":ID1,"roots":[{"id":0,"path":"/Users/a/.ssh","name":"ssh"},{"id":1,"path":"C:\\Users\\a\\claude","name":"claude"},{"id":2,"path":"/Users/a/.claude","name":"claude (2)"}],
+    let v = json!({"v":1,"vault_id":c.vault.id,"snapshot_id":ID1,"roots":[{"id":0,"path":"/Users/a/.ssh","name":"ssh"},{"id":1,"path":"C:\\Users\\a\\claude","name":"claude"},{"id":2,"path":"/Users/a/.claude","name":"claude (2)"}],
         "entries":[{"r":0,"p":"","k":"d"},{"r":0,"p":"config","k":"f","s":3,"h":h1,"b":b1},{"r":1,"p":"","k":"d"},{"r":1,"p":"f.txt","k":"f","s":5,"h":h2,"b":b2},{"r":2,"p":"","k":"d"},{"r":2,"p":"f.txt","k":"f","s":3,"h":h3,"b":b3}]});
     c.vault.write_index(ID1, &v, true);
     let to = c.root.join("out");
@@ -473,7 +583,7 @@ fn hidden_folders_stay_hidden_on_windows() {
     use std::os::windows::fs::MetadataExt;
     let c = case(1);
     let (h1, b1) = c.vault.write_blob(b"key");
-    let v = json!({"v":1,"snapshot_id":ID1,"roots":[{"id":0,"path":"C:\\Users\\a\\.ssh","name":".ssh"}],
+    let v = json!({"v":1,"vault_id":c.vault.id,"snapshot_id":ID1,"roots":[{"id":0,"path":"C:\\Users\\a\\.ssh","name":".ssh"}],
         "entries":[{"r":0,"p":"","k":"d","attr":2},{"r":0,"p":"keys","k":"d","attr":2},{"r":0,"p":"plain","k":"d","attr":0},{"r":0,"p":"keys/id","k":"f","s":3,"h":h1,"b":b1}]});
     c.vault.write_index(ID1, &v, true);
     let to = c.root.join("out");

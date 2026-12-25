@@ -73,6 +73,14 @@ pub fn newer_format() -> Error {
     Error::new(Kind::NewerFormat, "This backup was made by a newer version of Backup Base. Use a newer version of backupbase-restore to open it.")
 }
 
+/// A version whose own index says a newer format than this reader knows, naming the app that
+/// made it (as its index says) so the user knows which app restores it.
+fn newer_index(id: &str, app_version: &str) -> Error {
+    let known = !app_version.is_empty() && app_version.len() <= 32 && app_version.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'+'));
+    let (by, app) = if known { (format!("Backup Base {app_version}"), format!("Backup Base {app_version} or later")) } else { ("a newer version of Backup Base".to_string(), "the newest version of Backup Base".to_string()) };
+    Error::new(Kind::NewerFormat, format!("Version {id} was made by {by}, in a newer format than this tool can read. Restore it with {app}, or with a newer version of backupbase-restore."))
+}
+
 impl VaultHeader {
     pub fn read(dir: &Path) -> Result<VaultHeader> {
         let path = dir.join(HEADER_FILE);
@@ -346,6 +354,10 @@ pub struct Device {
 #[derive(Deserialize)]
 struct RawIndex<E> {
     #[serde(default)]
+    v: Option<u64>,
+    #[serde(default)]
+    vault_id: Option<String>,
+    #[serde(default)]
     snapshot_id: Option<String>,
     #[serde(default)]
     created_at: Option<String>,
@@ -363,6 +375,15 @@ struct RawIndex<E> {
     stats: Stats,
 }
 
+/// What says that an index is newer than this reader, read when the rest does not parse (a
+/// newer format may have changed anything else).
+#[derive(Deserialize)]
+struct Probe {
+    v: u64,
+    #[serde(default)]
+    device: Value,
+}
+
 /// A version index. `entries` is empty when read with `entries: false`.
 #[derive(Debug, Clone)]
 pub struct Index {
@@ -375,6 +396,9 @@ pub struct Index {
     pub archive: Option<ArchiveRef>,
 }
 
+/// The newest index format (its `v`) this reader knows.
+const INDEX_VERSION: u64 = 1;
+
 /// The decompressed JSON limit for an index read from a `.bbs` file of `file_len` bytes.
 pub fn index_limit(file_len: u64) -> u64 {
     (64u64 << 20).saturating_add(file_len.saturating_mul(256))
@@ -384,31 +408,34 @@ impl VaultHeader {
     /// Reads and checks one version index. `entries: false` skips the file list (listing).
     pub fn read_index(&self, keys: &Keys, id: &str, entries: bool) -> Result<Index> {
         let path = self.index_path(id);
-        let f = crate::store::open_regular(&path).map_err(|e| from_read(e, "the version index", &path))?;
-        let len = f.metadata().map(|m| m.len()).unwrap_or(0);
-        let (h, dec) = Decryptor::new(BufReader::with_capacity(1 << 16, f), &keys.snap, stream::KIND_INDEX).map_err(|e| from_read(e, "the version index", &path))?;
-        let limit = index_limit(len);
-        let reader: Box<dyn Read> = if h.zstd {
-            Box::new(Limit::new(Zstd::new(dec, stream::MAX_WINDOW_INDEX), limit, "the version index"))
-        } else {
-            Box::new(Limit::new(dec, limit, "the version index"))
-        };
-        let reader = BufReader::with_capacity(1 << 16, reader);
+        let reader = self.index_reader(keys, &path)?;
         let json_err = |e: serde_json::Error| -> Error {
+            if e.io_error_kind().is_none() {
+                let probe = self.index_reader(keys, &path).ok().and_then(|r| serde_json::from_reader::<_, Probe>(r).ok());
+                if let Some(p) = probe.filter(|p| p.v > INDEX_VERSION) {
+                    return newer_index(id, p.device.get("app_version").and_then(Value::as_str).unwrap_or(""));
+                }
+            }
             match e.io_error_kind() {
                 Some(k) if k != std::io::ErrorKind::InvalidData && k != std::io::ErrorKind::UnexpectedEof => from_read(std::io::Error::new(k, e.to_string()), "the version index", &path),
                 Some(_) => from_read(std::io::Error::new(std::io::ErrorKind::InvalidData, strip_json_pos(&e)), "the version index", &path),
                 None => corrupt(format!("The version index {} is damaged: {}.", display(&path), e)),
             }
         };
-        let (snapshot_id, created_at, layout, archive, device, roots, list, stats) = if entries {
+        let (v, vault_id, snapshot_id, created_at, layout, archive, device, roots, list, stats) = if entries {
             let raw: RawIndex<Vec<Entry>> = serde_json::from_reader(reader).map_err(json_err)?;
-            (raw.snapshot_id, raw.created_at, raw.layout, raw.archive, raw.device, raw.roots, raw.entries, raw.stats)
+            (raw.v, raw.vault_id, raw.snapshot_id, raw.created_at, raw.layout, raw.archive, raw.device, raw.roots, raw.entries, raw.stats)
         } else {
             let raw: RawIndex<IgnoredAny> = serde_json::from_reader(reader).map_err(json_err)?;
-            (raw.snapshot_id, raw.created_at, raw.layout, raw.archive, raw.device, raw.roots, Vec::new(), raw.stats)
+            (raw.v, raw.vault_id, raw.snapshot_id, raw.created_at, raw.layout, raw.archive, raw.device, raw.roots, Vec::new(), raw.stats)
         };
         let bad = |what: &str| corrupt(format!("The version index {} is damaged: {what}.", display(&path)));
+        if v.ok_or_else(|| bad("it has no format version"))? > INDEX_VERSION {
+            return Err(newer_index(id, device.as_ref().map_or("", |d| &d.app_version)));
+        }
+        if vault_id.as_deref() != Some(self.vault_id.as_str()) {
+            return Err(bad("it belongs to another backup"));
+        }
         if self.version == 2 {
             let a = archive.as_ref().ok_or_else(|| bad("it names no archive"))?;
             if layout.as_deref() != Some("archive") {
@@ -429,6 +456,28 @@ impl VaultHeader {
             check_entries(&idx, self.version).map_err(|m| bad(&m))?;
         }
         Ok(idx)
+    }
+
+    /// The decrypted, decompressed JSON of a version index, bounded in size.
+    fn index_reader(&self, keys: &Keys, path: &Path) -> Result<BufReader<Box<dyn Read>>> {
+        let f = crate::store::open_regular(path).map_err(|e| from_read(e, "the version index", path))?;
+        let limit = index_limit(f.metadata().map(|m| m.len()).unwrap_or(0));
+        let (h, dec) = Decryptor::new(BufReader::with_capacity(1 << 16, f), &keys.snap, stream::KIND_INDEX).map_err(|e| from_read(e, "the version index", path))?;
+        let reader: Box<dyn Read> = if h.zstd {
+            Box::new(Limit::new(Zstd::new(dec, stream::MAX_WINDOW_INDEX), limit, "the version index"))
+        } else {
+            Box::new(Limit::new(dec, limit, "the version index"))
+        };
+        Ok(BufReader::with_capacity(1 << 16, reader))
+    }
+
+    /// The newest version before `id` that can be restored now: its index can be read and its
+    /// archive is in the folder with the size the index states (version 2).
+    pub fn older_restorable(&self, keys: &Keys, id: &str) -> Option<String> {
+        let (ids, _) = self.version_files().ok()?;
+        ids.into_iter().rev().filter(|i| i.as_str() < id).find(|i| {
+            self.read_index(keys, i, false).is_ok_and(|idx| idx.archive.is_none_or(|a| std::fs::metadata(self.index_dir().join(&a.file)).is_ok_and(|m| m.is_file() && m.len() == a.size)))
+        })
     }
 }
 

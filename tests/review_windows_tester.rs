@@ -156,15 +156,16 @@ fn utf16_passcode_files_are_read() {
     assert!(stderr(&o).contains("The passcode file is not UTF-8 or UTF-16 text."), "{}", stderr(&o));
 }
 
-/// A backup with a small file and then a 512 MiB file (stored as a tiny blob), for Ctrl+C.
+/// A backup with a small file and then a file of `size` zeros (stored as a tiny blob), for
+/// Ctrl+C. Without `hash` the recorded SHA-256 is not the right one (hashing gigabytes takes
+/// long): such a file can never be restored to its end, only stopped or refused.
 #[cfg(unix)]
-fn big_backup(root: &Path) -> TestVault {
+fn big_backup(root: &Path, size: u64, hash: bool) -> TestVault {
     use serde_json::json;
     use sha2::{Digest, Sha256};
 
     let vault = TestVault::create(&root.join("dest").join("Documents"), 1);
-    // 512 MiB of zeros as a tiny zstd frame of RLE blocks (window 128 KiB).
-    let size: u64 = 512 << 20;
+    // Zeros as a tiny zstd frame of RLE blocks (window 128 KiB).
     let block: u32 = 128 << 10;
     let n = size / block as u64;
     let mut frame = vec![0x28, 0xB5, 0x2F, 0xFD, 0x00, 0x38];
@@ -175,7 +176,7 @@ fn big_backup(root: &Path) -> TestVault {
     }
     let mut h = Sha256::new();
     let zeros = vec![0u8; block as usize];
-    for _ in 0..n {
+    for _ in 0..if hash { n } else { 0 } {
         h.update(&zeros);
     }
     let sha: [u8; 32] = h.finalize().into();
@@ -188,10 +189,15 @@ fn big_backup(root: &Path) -> TestVault {
     vault
 }
 
-/// Waits until the large file's temporary file in `docs` has some data, then sends SIGINT.
+/// Waits until the large file's temporary file in `docs` has some data, then sends SIGINT
+/// (from this process: starting `kill` takes too long on a busy computer).
 #[cfg(unix)]
 fn ctrl_c_while_writing(docs: &Path, pid: u32) {
     use std::time::{Duration, Instant};
+    extern "C" {
+        fn kill(pid: i32, signal: i32) -> i32;
+    }
+    const SIGINT: i32 = 2;
     let start = Instant::now();
     loop {
         let writing = fs::read_dir(docs).map(|rd| rd.flatten().any(|d| d.file_name().to_string_lossy().starts_with(".bbrestore-") && d.metadata().is_ok_and(|m| m.len() > 1 << 20))).unwrap_or(false);
@@ -201,11 +207,13 @@ fn ctrl_c_while_writing(docs: &Path, pid: u32) {
         assert!(start.elapsed() < Duration::from_secs(30), "the large file was never being written");
         std::thread::sleep(Duration::from_millis(1));
     }
-    assert!(std::process::Command::new("kill").args(["-INT", &pid.to_string()]).status().unwrap().success());
+    // SAFETY: plain values; `pid` is a child nobody has waited for yet, so it is still ours.
+    assert_eq!(unsafe { kill(pid as i32, SIGINT) }, 0);
 }
 
 /// Ctrl+C (SIGINT) while a large file is written: the temporary file is removed, the files
-/// already restored stay, and the exit code is 130.
+/// already restored stay, and the exit code is 130. The file is 4 GiB, so that a busy computer
+/// has seconds to send the signal; normally only the first few MB are ever written.
 #[cfg(unix)]
 #[test]
 fn ctrl_c_removes_the_file_being_written() {
@@ -213,7 +221,7 @@ fn ctrl_c_removes_the_file_being_written() {
 
     let tmp = tempfile::tempdir().unwrap();
     let root = fs::canonicalize(tmp.path()).unwrap();
-    let vault = big_backup(&root);
+    let vault = big_backup(&root, 4 << 30, false);
     let to = root.join("out");
     let child = Command::new(bin()).args(["restore", s(&vault.dir), "--to", s(&to)]).env("BB_PASSCODE", PASS).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
     let docs = to.join("Documents");
@@ -233,7 +241,7 @@ fn an_ignored_ctrl_c_stays_ignored() {
 
     let tmp = tempfile::tempdir().unwrap();
     let root = fs::canonicalize(tmp.path()).unwrap();
-    let vault = big_backup(&root);
+    let vault = big_backup(&root, 512 << 20, true);
     let to = root.join("out");
     let child = Command::new("sh")
         .args(["-c", "trap '' INT; exec \"$0\" \"$@\"", bin(), "restore", s(&vault.dir), "--to", s(&to)])

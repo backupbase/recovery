@@ -2,11 +2,12 @@
 //!
 //! Every restored path is `<target>/<root name>/<p>`. An index path is `/`-separated and
 //! relative: an empty component, `.`, `..` or a NUL byte refuses the entry (so a leading `/`,
-//! traversal and absolute paths never leave the target). On Windows, characters Windows does
-//! not allow in names (`<>:"|?*`, `\` and control characters) become `_` and are reported, so a
-//! drive letter (`C:`) or a backslash can never form a path; a trailing dot or space becomes
-//! `_`; and reserved device names (CON, PRN, AUX, NUL, COM0-9, LPT0-9, CONIN$, CONOUT$, with
-//! or without an extension) are refused. On macOS and Linux those names are ordinary.
+//! traversal and absolute paths never leave the target). On Windows a start like a drive
+//! letter (`C:`) is refused too, characters Windows does not allow in names (`<>:"|?*` and
+//! control characters) become `_` and are reported, `\` separates names, trailing dots and
+//! spaces become `_`, and reserved device names (CON, PRN, AUX, NUL, COM0-9, LPT0-9, CONIN$,
+//! CONOUT$, with or without an extension) are refused. On macOS and Linux those names are
+//! ordinary. Root folder names have a rule of their own (`root_dirs`).
 
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
@@ -17,7 +18,8 @@ use crate::vault::Root;
 
 pub const WINDOWS: bool = cfg!(windows);
 
-/// A name component as it will be written on this computer (`windows` selects the rules).
+/// One name made safe for this computer (`windows` selects the rules): the rule for root
+/// folder names, and the start of the rule for names below them (`fix_path`).
 pub fn fix_component(c: &str, windows: bool) -> Result<Cow<'_, str>, &'static str> {
     if c.is_empty() || c == "." || c == ".." {
         return Err("its path is not a safe relative path");
@@ -63,24 +65,44 @@ pub fn is_reserved_windows(c: &str) -> bool {
         || ((stem.starts_with("COM") || stem.starts_with("LPT")) && matches!(&stem[3..], "¹" | "²" | "³"))
 }
 
-/// The components below the root folder for an index path `p` (empty for the root itself).
-/// Returns the safe components and whether any of them was changed.
+/// The components below the root folder for an index path `p` (empty for the root itself), by
+/// the same rule as the Backup Base app (FORMAT.md "Restore", Names below a root). Refused on
+/// every computer: an empty component (so a leading `/` too), `.`, `..` and a NUL. On Windows
+/// `\` separates components too (so a leading `\` is refused), a start like a drive letter
+/// (`C:`) and a component of only dots and spaces are refused, and every trailing dot and
+/// space becomes `_`. On macOS and Linux `C:x` and `\x` are ordinary names.
+/// Returns the safe components and whether a name in them was changed.
 pub fn fix_path(p: &str, windows: bool) -> Result<(Vec<String>, bool), &'static str> {
     if p.is_empty() {
         return Ok((vec![], false));
     }
+    if windows && starts_with_drive(p) {
+        return Err("its path starts like a drive letter");
+    }
+    let seps: &[char] = if windows { &['/', '\\'] } else { &['/'] };
     let mut out = Vec::new();
     let mut changed = false;
-    for c in p.split('/') {
-        match fix_component(c, windows)? {
-            Cow::Borrowed(s) => out.push(s.to_string()),
-            Cow::Owned(s) => {
-                changed = true;
-                out.push(s)
-            }
+    for c in p.split(seps) {
+        let fixed = fix_component(c, windows)?;
+        if !windows {
+            out.push(fixed.into_owned());
+            continue;
         }
+        let kept = c.trim_end_matches(['.', ' ']).len();
+        if kept == 0 {
+            return Err("its name is not allowed on Windows");
+        }
+        // (Dots and spaces are one byte, and fix_component replaces one byte with one.)
+        let name = format!("{}{}", &fixed[..kept], "_".repeat(c.len() - kept));
+        changed |= name != c;
+        out.push(name);
     }
     Ok((out, changed))
+}
+
+fn starts_with_drive(p: &str) -> bool {
+    let b = p.as_bytes();
+    b.len() >= 2 && b[1] == b':' && b[0].is_ascii_alphabetic()
 }
 
 /// The last component of a root's original path. A path made on Windows (not starting with
@@ -90,8 +112,7 @@ pub fn fix_path(p: &str, windows: bool) -> Result<(Vec<String>, bool), &'static 
 fn last_component(path: &str) -> Option<&str> {
     let seps: &[char] = if path.starts_with('/') { &['/'] } else { &['/', '\\'] };
     let last = path.rsplit(seps).find(|c| !c.is_empty())?;
-    let b = last.as_bytes();
-    (!(b.len() == 2 && b[1] == b':' && b[0].is_ascii_alphabetic())).then_some(last)
+    (!(last.len() == 2 && starts_with_drive(last))).then_some(last)
 }
 
 /// The folder name each root gets in the target (FORMAT.md "Restore", Chosen folder): the
@@ -127,17 +148,16 @@ pub fn root_dirs(roots: &[Root], windows: bool) -> HashMap<u32, String> {
     out
 }
 
-/// `name (restored).ext`, `name (restored 2).ext`..., shortened on a character boundary so
-/// the name fits in 255 bytes.
+/// `name (restored).ext`, `name (restored 2).ext`..., in at most 255 bytes: the name is
+/// shortened first (on a character boundary), an extension too long to keep is dropped.
 pub fn restored_name(name: &str, n: u32) -> String {
     let tag = if n <= 1 { " (restored)".to_string() } else { format!(" (restored {n})") };
     let (stem, ext) = match name.rfind('.') {
         Some(i) if i > 0 => (&name[..i], &name[i..]),
         _ => (name, ""),
     };
-    let (stem, ext) = if ext.len() + tag.len() > 128 { (name, "") } else { (stem, ext) };
-    let room = 255usize.saturating_sub(tag.len() + ext.len());
-    let mut cut = stem.len().min(room);
+    let ext = if tag.len() + ext.len() < 255 { ext } else { "" };
+    let mut cut = stem.len().min(255 - tag.len() - ext.len());
     while !stem.is_char_boundary(cut) {
         cut -= 1;
     }
@@ -154,8 +174,7 @@ pub fn link_stays_inside(link_dir: &[String], target: &str) -> bool {
     if target.is_empty() || target.starts_with('/') || target.starts_with('\\') || target.contains('\0') {
         return false;
     }
-    let b = target.as_bytes();
-    if b.len() >= 2 && b[1] == b':' && b[0].is_ascii_alphabetic() {
+    if starts_with_drive(target) {
         return false;
     }
     let mut depth = link_dir.len() as i64;
@@ -226,7 +245,55 @@ mod tests {
         for bad in ["/abs", "a//b", "a/../b", "../x", "a/.", "a/"] {
             assert!(fix_path(bad, false).is_err(), "{bad}");
         }
-        assert_eq!(fix_path("C:/Windows/x", true).unwrap(), (vec!["C_".to_string(), "Windows".into(), "x".into()], true));
+    }
+
+    /// The outputs of the Backup Base app's own rule for names below a root. The app and this
+    /// tool must agree on every line: the same backup restores under the same names.
+    #[test]
+    fn names_below_a_root_are_the_apps() {
+        let ok = |p: &str, w: bool, want: &[&str], changed: bool| assert_eq!(fix_path(p, w), Ok((want.iter().map(|s| s.to_string()).collect(), changed)), "{p:?} windows={w}");
+        let refused = |p: &str, w: bool| assert!(fix_path(p, w).is_err(), "{p:?} windows={w}");
+        // Every trailing dot and space is replaced on Windows, not only the last one.
+        ok("trail. ", true, &["trail__"], true);
+        ok("a/dots..", true, &["a", "dots__"], true);
+        ok("notes: q?.txt/trail. ", true, &["notes_ q_.txt", "trail__"], true);
+        ok("trail. ", false, &["trail. "], false);
+        // A name of only dots and spaces: refused on Windows, ordinary elsewhere.
+        for p in ["...", "a/... ", "a/ /b", "a/.. "] {
+            refused(p, true);
+        }
+        ok("a/...", false, &["a", "..."], false);
+        // A start like a drive letter is refused on Windows; further down it is a name, and so
+        // it is everywhere on macOS and Linux (a Mac file can be called "W:E report.xlsx").
+        for p in ["C:x", "c:", "C:/Windows/x", "C:\\x", "W:E report.xlsx"] {
+            refused(p, true);
+        }
+        for p in ["C:x", "c:", "C:\\x", "W:E report.xlsx"] {
+            ok(p, false, &[p], false);
+        }
+        ok("C:/Windows/x", false, &["C:", "Windows", "x"], false);
+        refused("C:/../x", false);
+        ok("a/C:x", true, &["a", "C_x"], true);
+        ok("a/C:x", false, &["a", "C:x"], false);
+        // "\" separates names on Windows and is part of a name elsewhere, also at the start.
+        ok("x\\y", true, &["x", "y"], false);
+        ok("x\\y", false, &["x\\y"], false);
+        refused("a\\..\\..\\x", true);
+        refused("a\\\\b", true);
+        refused("\\x", true);
+        refused("\\\\server\\share\\x", true);
+        ok("\\x", false, &["\\x"], false);
+        ok("\\\\server\\share\\x", false, &["\\\\server\\share\\x"], false);
+        for p in ["/x", "//server/share"] {
+            refused(p, true);
+            refused(p, false);
+        }
+        refused("dir/nul.txt", true);
+        ok("dir/nul.txt", false, &["dir", "nul.txt"], false);
+        // Root folder names keep their own rule: the last character only, and never refused.
+        assert_eq!(fix_component("trail. ", true).unwrap(), "trail._");
+        assert_eq!(fix_component("...", true).unwrap(), ".._");
+        assert_eq!(fix_component("C:x", true).unwrap(), "C_x");
     }
 
     #[test]
@@ -240,6 +307,10 @@ mod tests {
         let n = restored_name(&long, 1);
         assert!(n.len() <= 255 && n.ends_with(" (restored).txt"), "{n} {}", n.len());
         assert!(n.starts_with('é'));
+        // As the app: a long extension stays while it fits, else it is dropped.
+        let ext = format!(".{}", "x".repeat(199));
+        assert_eq!(restored_name(&format!("{}{ext}", "n".repeat(50)), 1), format!("{} (restored){ext}", "n".repeat(44)));
+        assert_eq!(restored_name(&format!("n.{}", "x".repeat(250)), 1), "n (restored)");
     }
 
     #[test]

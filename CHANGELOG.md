@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.1.4 (2026-12-25)
+
+- A version whose index says a newer format than this tool knows is refused (exit code 4), with the Backup Base version that made it, instead of being read by guesswork or called damaged. No released Backup Base writes one. An index that belongs to another backup is refused as damage.
+- When the newest version's archive is not in the backup folder yet (the folder may still be syncing), `restore` still stops with exit code 4, and now names the newest older version that can be restored now, with its `--version` value.
+- File and folder names below a backed-up folder follow exactly the rule of the Backup Base app, written down in FORMAT.md ("Names below a root"). On Windows every trailing dot and space becomes `_` (`trail. ` is restored as `trail__`, not `trail._`), a name of only dots and spaces is refused, `\` separates names, and a path that starts like a drive letter (`C:x`, directly in the backed-up folder) or with `\` is refused and listed. On macOS and Linux nothing changes: those are ordinary names there and are restored as they are.
+- A `(restored)` name keeps a long extension while the whole name fits, as the app does.
+- FORMAT.md: what a reader checks in an index, when a change needs a new version of the format, how Linux links made in WSL are stored, what depends on public-key cryptography (nothing), and corrections.
+- Release builds use one exact Rust version.
+- Every release now has two signatures on `SHA256SUMS`: `SHA256SUMS.minisig` (minisign, Ed25519) and `SHA256SUMS.mldsa87.sig` (ML-DSA-87, FIPS 204, a post-quantum signature next to the classical one). Both public keys are in this repository, and the README says how to check a download with them.
+- `serde` 1.0.230 instead of 1.0.229, which was withdrawn (yanked) from crates.io.
+
 ## 0.1.3 (2026-09-29)
 
 - A backed-up folder whose name starts with a dot is restored under its own name: `~/.ssh` goes to `<target>/.ssh`, not `<target>/ssh`, and `~/.claude` backed up next to `~/claude` goes to `<target>/.claude`, not `<target>/claude (2)`. Backup Base 1.1.3 and earlier recorded these names without the dot, so the folder name now comes from the last part of the folder's original path (made on macOS or Windows alike), and from the recorded name only when the path gives no usable one. `files` shows the same names.
