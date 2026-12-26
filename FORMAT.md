@@ -1,21 +1,22 @@
 <!-- The published Backup Base vault format specification: the same text the app is built from, without references to the app's private source code. -->
 
-# Backup Base vault format (versions 1 and 2)
+# Backup Base vault format (versions 1, 2 and 3)
 
 This is the on-disk format the app writes into the user's synced folder. It is a public contract: a vault written by any released version must stay restorable by every later version, on either OS. Change it only by adding a new `version` and keeping the reader for old ones.
 
-Two versions exist, and the app reads and writes both:
+Three versions exist, and the app (2.1 and later) reads and writes all of them:
 
 - **Version 1, files layout** (app 1.0.x): one encrypted blob per distinct file content, deduplicated, plus one encrypted snapshot index per run. Everything from "Layout" to "Renaming a backup set" below describes it.
-- **Version 2, archive layout** (app 1.1.0 and later): one encrypted archive plus one encrypted index per run that changed something. Every new backup set is version 2. See "Format v2: one archive per run" at the end; it reuses v1's cryptography, `vault.bbv` key wrap, `writer.json`, encrypted file format and snapshot JSON, and says exactly what differs.
+- **Version 2, archive layout** (app 1.1.0 and later): one encrypted archive plus one encrypted index per run that changed something. Every new backup set is version 2. See "Format v2: one archive per run" below; it reuses v1's cryptography, `vault.bbv` key wrap, `writer.json`, encrypted file format and snapshot JSON, and says exactly what differs.
+- **Version 3, archive layout with changes versions** (app 2.1 and later): version 2 plus versions that hold only what changed since an earlier complete copy. See "Format v3: versions that hold only what changed" at the end, which says exactly what differs from version 2.
 
-A vault never changes version: sets made by 1.0.x stay version 1 and keep backing up and restoring. The engine picks the code path from `vault.bbv`'s `version`.
+A version 1 vault stays version 1. A version 2 vault becomes version 3 when it gets its first changes version, and stays version 3. Sets made by 1.0.x (version 1) keep backing up and restoring. The engine picks the code path from `vault.bbv`'s `version`.
 
 Goals, from the website's promises: files are encrypted on the device with the user's passcode (AES-256) before they reach the synced folder; the cloud sees only sealed files; any file or folder can be restored, on any computer, with only the passcode.
 
 ## Changing the format
 
-- **A new kind of entry (a new `k`), or any change that makes an old reader misread an index or archive, needs a new `version` (or version 2 `layout`) in `vault.bbv`.** Apps read an unknown `k` as damage and pass over that version, and so does the published recovery tool; and before 0.1.4 the tool did not read the index's own `v`. So raising only `v` in the index is not enough: `vault.bbv` is what every released reader checks first and refuses with a clear message. A new optional field that readers may ignore needs no new version.
+- **A new kind of entry (a new `k`), or any change that makes an old reader misread an index or archive, needs a new `version` (or a new `layout` of version 2 or 3) in `vault.bbv`.** Apps read an unknown `k` as damage and pass over that version, and so does the published recovery tool; and before 0.1.4 the tool did not read the index's own `v`. So raising only `v` in the index is not enough: `vault.bbv` is what every released reader checks first and refuses with a clear message. Version 3 follows this rule. A new optional field that readers may ignore needs no new version.
 - **A change to how the app writes `roots` (their names, order or paths) costs each affected version 2 set one full archive.** Change detection compares the roots with the newest version's, so the first run after such an update saves everything again even when no file changed. (A version 1 set writes one new index and does not read its files again, unless a root's `path` changed.)
 
 ## Layout
@@ -64,7 +65,7 @@ Changing the passcode re-wraps the same MK with a new salt and KEK (keeping the 
 
 ## Post-quantum
 
-A vault of either version uses no public-key cryptography, only Argon2id, AES-256-GCM, HKDF and HMAC with SHA-256, and SHA-256 hashes. So nothing in it depends on elliptic curves, and its secrecy rests on the passcode.
+A vault of any version uses no public-key cryptography, only Argon2id, AES-256-GCM, HKDF and HMAC with SHA-256, and SHA-256 hashes. So nothing in it depends on elliptic curves, and its secrecy rests on the passcode.
 
 ## vault.bbv
 
@@ -81,11 +82,11 @@ A vault of either version uses no public-key cryptography, only Argon2id, AES-25
 }
 ```
 
-Readers must reject `format` other than `backupbase-vault` and `version` they do not know, with a clear message ("This backup was made by a newer version of Backup Base. Update the app to open it.").
+Readers must reject `format` other than `backupbase-vault` and `version` they do not know (above 3), or a version 2 or 3 `layout` they do not know, with a clear message ("This backup was made by a newer version of Backup Base. Update the app to open it.").
 
 KDF parameters: writers create every vault with the v1 values above (m 65536 KiB, t 3, p 1); a passcode change keeps the parameters already stored in the vault. Readers use the parameters stored in `kdf`, as long as they are within bounds (m 8 KiB to 1 GiB, i.e. 8..=1048576 KiB; t 1..=16; p 1..=8; and m >= 8 x p, Argon2's own minimum), and reject anything outside them as `corrupt` before running Argon2, so a tampered header cannot make the app allocate huge memory or spin for minutes.
 
-Reader error codes (the names the app uses): `not_a_vault` (no vault.bbv, not JSON, or `format` is not `backupbase-vault`), `newer_format` (`version` above 2 or a version 2 `layout` this reader does not know, see "Format v2"; or an unknown `kdf.alg` / `kdf.v` / `wrapped_key.alg`), `corrupt` (a missing or malformed field, `vault_id` not a UUID, KDF parameters out of bounds, a salt under 8 bytes, a nonce that is not 12 bytes, `ct` that is not 48 bytes), `wrong_passcode` (the key wrap does not authenticate). Blobs and snapshots that fail authentication are `corrupt`; a missing blob is `not_found`.
+Reader error codes (the names the app uses): `not_a_vault` (no vault.bbv, not JSON, or `format` is not `backupbase-vault`), `newer_format` (`version` above 3 or a version 2 or 3 `layout` this reader does not know, see "Format v2" and "Format v3"; or an unknown `kdf.alg` / `kdf.v` / `wrapped_key.alg`), `corrupt` (a missing or malformed field, `vault_id` not a UUID, KDF parameters out of bounds, a salt under 8 bytes, a nonce that is not 12 bytes, `ct` that is not 48 bytes), `wrong_passcode` (the key wrap does not authenticate). Blobs and snapshots that fail authentication are `corrupt`; a missing blob is `not_found`.
 
 ## writer.json
 
@@ -145,7 +146,7 @@ Decrypts (and decompresses) to UTF-8 JSON:
 
 - `r` root id, `p` path relative to that root with `/` separators (never leading `/`, never `..`; the root itself is `""`), `k` kind (`f` file, `d` directory, `l` symlink), `s` size, `m` mtime in Unix milliseconds, `mode` Unix permission bits (macOS; omitted on Windows), `attr` Windows attribute bits we restore (1 readonly, 2 hidden; omitted on macOS), `h` SHA-256 of plaintext, `b` blob id, `t` symlink target (stored, never followed).
 - `roots[].name` is the backed-up folder's own name (app 1.1.4 and later): `\/:*?"<>|` and control characters dropped, whitespace and trailing dots trimmed, at most 80 characters, leading dots kept (`.ssh`); an empty result (a root of `/`) is `Backup`. Names are made unique ignoring case with ` (2)`, ` (3)`. The app uses it in Activity lines and messages. Indexes written before app 1.1.4 may hold a name without its leading dot (`.ssh` as `ssh`, and `.claude` as `claude (2)` when `claude` was also backed up), which is why readers take the restored folder's name from `path` (see "Restore", Chosen folder).
-- Readers check that an index is one they can read and belongs to this vault: `v` above 1 is `newer_format` (checked even when the rest of the JSON does not parse), and a `vault_id` that is not the one in `vault.bbv` is `corrupt`. The app also treats a `snapshot_id` that is not the file's name as `corrupt`. The published recovery tool makes the first two checks from 0.1.4, and names the app version that made a newer index (`device.app_version`).
+- Readers check that an index is one they can read and belongs to this vault: `v` above 2 is `newer_format` (checked even when the rest of the JSON does not parse), `v` 2 is a changes version and valid only with `"layout": "changes"` (see "Format v3"), and a `vault_id` that is not the one in `vault.bbv` is `corrupt`. The app also treats a `snapshot_id` that is not the file's name as `corrupt`, and so does the published recovery tool from 0.2.0, for indexes in `archives/`. The published recovery tool refuses a `v` it does not know and a wrong `vault_id` from 0.1.4, and names the app version that made a newer index (`device.app_version`).
 - Entries are sorted by (`r`, `p`) so readers can build a tree in one pass.
 - A root may list only some entries of its folder, and may have no entry for the folder itself (no entry with `p` `""`, and in version 2 no `r<root id>/` entry in the archive). Readers show entries whose parent folder is not listed at the top of their root, and create the folders they need when restoring; they change no permissions or times of a folder that is not listed. The app (1.1.9 and later) saves single chosen files this way, under a root whose `path` is their parent folder: files chosen from one folder share one root, which lists only them. Whether a source is a file or a folder follows what is on the disk at the start of each run: a chosen file that has become a folder at the same path is saved as a folder root from then on, and the reverse. A source that is missing, unreadable, a link or a special file keeps the kind it had.
 - `stats.new_files` / `new_bytes`: files whose content was not in the vault before this run (new or edited files). A renamed or moved file whose content is already stored, or a file only touched, does not count.
@@ -245,7 +246,7 @@ The v1 header with `"version": 2` and `"layout": "archive"`:
 { "format": "backupbase-vault", "version": 2, "layout": "archive", "vault_id": "...", "name": "Documents", "created_at": "...", "created_by": { ... }, "kdf": { ... }, "wrapped_key": { ... } }
 ```
 
-The key wrap is unchanged (AAD `"backupbase-vault-v1:" + vault_id`), so the same passcode unwraps the master key of either version. A version 1 header has no `layout` field; a v1 `vault.bbv` rewritten by a newer app (passcode change, rename) keeps it absent, so 1.0.x still opens it. Readers: version 1 with `layout` absent or `"files"`, and version 2 with `"archive"`, are known; version 2 without a layout or version 1 with another layout is `corrupt`; version 2 with another layout, or a version above 2, is `newer_format`. App 1.0.x refuses version 2 with its "newer version" message.
+The key wrap is unchanged (AAD `"backupbase-vault-v1:" + vault_id`), so the same passcode unwraps the master key of either version. A version 1 header has no `layout` field; a v1 `vault.bbv` rewritten by a newer app (passcode change, rename) keeps it absent, so 1.0.x still opens it. Readers: version 1 with `layout` absent or `"files"`, version 2 with `"archive"`, and version 3 with `"archive"` (see "Format v3"), are known; version 2 or 3 without a layout, or version 1 with another layout, is `corrupt`; version 2 or 3 with another layout, or a version above 3, is `newer_format`. App 1.0.x refuses version 2, and every app before 2.1 refuses version 3, with the "newer version" message.
 
 ### The archive (`.bba`)
 
@@ -279,7 +280,7 @@ An encrypted file of kind 2 with `K_snap`, exactly like a v1 snapshot, holding t
 - Entries are v1 entries without `b` (there are no blobs). A file entry may carry `"c": true`: the file changed while it was being read, so the stored copy (still exactly `s` bytes, `h` their hash) may be incomplete (see "A file that changes during a run").
 - A file entry **without `h`** is listed but not stored: the file could not be opened (locked, no permission) or was online-only (see "Online-only cloud files") when the run was made. It has no tar entry (readers skip it when they match the archive against the index), it is not counted in `stats.files` or `stats.bytes`, Restore neither lists nor restores it (a restore of a folder holding it says so in a note), and an older version may hold its last copy. Indexes written before this rule always have `h` on files.
 - `stats.new_files` / `new_bytes`: files whose path is new or whose hash differs from the previous index (a renamed file counts as new here).
-- In a version 2 vault an index without `layout: "archive"` and a valid `archive` object is `corrupt`; in a version 1 vault a snapshot with them is `corrupt`.
+- In a version 2 vault an index without `layout: "archive"` (or, from version 3 on, `layout: "changes"` with a `base`, see "Format v3", which also says why a version 2 header above such an index is accepted) and a valid `archive` object is `corrupt`; in a version 1 vault a snapshot with them is `corrupt`.
 
 ### Backup run algorithm
 
@@ -289,12 +290,12 @@ An encrypted file of kind 2 with `K_snap`, exactly like a v1 snapshot, holding t
 4. **Change detection** (the v1 rule without hashes): the walk equals the baseline when the roots are the same and every entry matches in path, kind, size, mtime, mode and attributes (files), mode and attributes (folders; folder times alone never count), target and mtime (links). Roots, and single chosen files, that could not be read or found this time are left out of the comparison (their last copies stay in older archives). A new archive would not hold what cannot be read, so these never count as a change by themselves:
    - a file that is online-only now (whatever the baseline holds for it);
    - a file the baseline lists without content (no `h`) that still cannot be opened (the run tries to open it, non-blocking, and reports it as skipped again); once it opens, that is a change and the next archive stores it.
-   A file entry marked `c` with the walk's size and time counts as a change once: it is unchanged only when the version before the baseline also marked it `c` with the same size and time (it was already saved again once and came out incomplete again, as with a lock another app holds while it has the file open), so a lasting lock never makes every run write a complete archive.
-   Also a change: the baseline's archive is missing or has another size than its index says, or the last "Verify backup" found it damaged. If nothing changed, nothing is written ("No changes since last run").
-5. Check free space in the local staging folder: the estimated archive size plus 64 MB. The estimate starts from today's data (the sizes of the files the run reads, online-only ones left out) plus an overhead of 1 KiB per entry and 64 KiB. After a previous archive (whose index lists any data) it is the data times that archive's ratio of archive size to data, limited to 0.02..1.05, times 1.1, plus the overhead, but never more than 5% above the data plus the overhead; on a first run it is the data plus the overhead (incompressible worst case). Not enough: the run fails with "There is not enough free space on this computer to prepare the backup..." and writes nothing. A disk that fills up anyway during the run gives the same message.
-6. **Archive** in the local staging folder (the run's own `<app data>/staging/<random id>/`, always local, even when other writes fell back to `<vault>/.staging`): one pass in index order. A few reader threads open upcoming files and read their first 256 KB ahead of the writer (at most 32 files ahead, so memory stays bounded); the writer streams each file's declared size into the tar stream, hashing it, through zstd and the STREAM encryption, hashing the ciphertext. Online-only files are never opened. A file that cannot be opened is reported as skipped; on macOS a file is opened without waiting and checked, and one that is no longer a regular file (a FIFO put in its place since the walk) is refused and skipped the same way. Both kinds are listed in the index without content (no `h`) and left out of the archive. A cancel ends the run without waiting for a reader stuck in an open (a network disk that stopped answering). Then fsync.
-7. **Verify** the staged archive completely, before any of it reaches the synced folder: decrypt, decompress, parse every tar entry against the index, compare every file's size and SHA-256, check the end of the stream, and the ciphertext's size and SHA-256. Any problem: the staged file is deleted and the run fails; nothing in the vault changed.
-8. **Move in**: flush the staged archive to the drive itself (F_FULLFSYNC on macOS, where plain fsync can leave it in the drive's cache), rename it to `archives/<id>.bba` (atomic) and flush the `archives/` folder, so an index can never survive a power cut that its archive does not; then write the index `archives/<id>.bbs` through staging and read it back. Across volumes (the vault on another disk than the app's data folder) the archive is first copied into this run's own subfolder `<vault>/.staging/<random id>/`, flushed, read back and compared with the verified SHA-256, then renamed. Limitation of that fallback: while the copy is written, a sync client can see a growing file of the archive's full size in `.staging` and may start uploading it; it is gone when the run ends (after a crash, the next run of the set deletes `.staging`). Every writer (a run, a rename, a take over) stages in its own subfolder and removes only that one, so a quick write never deletes a running backup's copy. A cancel during steps 6 and 7 leaves nothing behind; once step 8 starts, its two renames always finish.
+   A file entry marked `c` with the walk's size and time counts as a change once: it is unchanged only when the version before the baseline also marked it `c` with the same size and time (it was already saved again once and came out incomplete again, as with a lock another app holds while it has the file open), so a lasting lock never makes every run write an archive.
+   Also a change: the baseline's archive is missing or has another size than its index says, or it is known to be damaged (found by "Verify backup" or by a restore on this computer, see "When a base is missing or damaged"). When the baseline is a changes version, the same holds for the archive of its base, and it is also a change when the base's index is missing, damaged or not the recorded one. If nothing changed, nothing is written ("No changes since last run"). Otherwise the run saves a complete copy or, when the user chose that for the set, a changes version (see "When a new complete copy is saved").
+5. Check free space in the local staging folder: the estimated archive size plus 64 MB. The estimate starts from today's data (the sizes of the files the run reads, online-only ones left out; for a changes version, only the files it stores) plus an overhead of 1 KiB per entry and 64 KiB. After a previous archive (whose index lists any data) it is the data times that archive's ratio of archive size to data, limited to 0.02..1.05, times 1.1, plus the overhead (when the previous version is a changes version, the ratio is `base.size` to that version's `stats.bytes`, never that of its own small archive), but never more than 5% above the data plus the overhead; on a first run it is the data plus the overhead (incompressible worst case). Not enough: the run fails with "There is not enough free space on this computer to prepare the backup..." and writes nothing. A disk that fills up anyway during the run gives the same message.
+6. **Archive** in the local staging folder (the run's own `<app data>/staging/<random id>/`, always local, even when other writes fell back to `<vault>/.staging`): one pass in index order. A few reader threads open upcoming files and read their first 256 KB ahead of the writer (at most 32 files ahead, so memory stays bounded); the writer streams each file's declared size into the tar stream, hashing it, through zstd and the STREAM encryption, hashing the ciphertext. Online-only files are never opened, and neither are the marked files of a changes version (see "Format v3", What a writer does). A file that cannot be opened is reported as skipped; on macOS a file is opened without waiting and checked, and one that is no longer a regular file (a FIFO put in its place since the walk) is refused and skipped the same way. Both kinds are listed in the index without content (no `h`) and left out of the archive. A cancel ends the run without waiting for a reader stuck in an open (a network disk that stopped answering). Then fsync.
+7. **Verify** the staged archive completely, before any of it reaches the synced folder: decrypt, decompress, parse every tar entry against the index, compare every file's size and SHA-256, check the end of the stream, and the ciphertext's size and SHA-256. For a changes version the archive is checked against the index entries that are in its own archive, and then every marked entry against the base's index (check 10 in "What a reader checks and refuses"). Any problem: the staged file is deleted and the run fails; nothing in the vault changed.
+8. **Move in**: for a changes version, first look again that the base's index is there and its archive has the recorded size (if not, the run fails and nothing in the vault changed), then write `vault.bbv` as version 3 when it is not yet. For every version: flush the staged archive to the drive itself (F_FULLFSYNC on macOS, where plain fsync can leave it in the drive's cache), rename it to `archives/<id>.bba` (atomic) and flush the `archives/` folder, so an index can never survive a power cut that its archive does not; then write the index `archives/<id>.bbs` through staging and read it back. Across volumes (the vault on another disk than the app's data folder) the archive is first copied into this run's own subfolder `<vault>/.staging/<random id>/`, flushed, read back and compared with the verified SHA-256, then renamed. Limitation of that fallback: while the copy is written, a sync client can see a growing file of the archive's full size in `.staging` and may start uploading it; it is gone when the run ends (after a crash, the next run of the set deletes `.staging`). Every writer (a run, a rename, a take over) stages in its own subfolder and removes only that one, so a quick write never deletes a running backup's copy. A cancel during steps 6 and 7 leaves nothing behind; once step 8 starts, its two renames always finish.
 9. Retention (below), then rewrite `HOW-TO-RESTORE.txt`.
 
 A crash can leave at worst a staging file (deleted at the next start) or, between the two renames of step 8, an archive without its index; a later run deletes such an archive once it is 48 hours older than the newest complete version (so a pair still arriving from another computer through sync is never cut short).
@@ -311,34 +312,204 @@ Such an entry gets `"c": true`, `h` is the hash of what was stored, the run reco
 
 ### Online-only cloud files
 
-Cloud clients can keep a file's name and size on this computer while its content stays in the cloud until something opens it: iCloud Drive with "Optimize Mac Storage" and File Provider clients such as OneDrive on macOS (a dataless file, `st_flags` bit `SF_DATALESS` 0x40000000), OneDrive Files On-Demand and Known Folder Move on Windows (attributes `FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS` 0x400000, `FILE_ATTRIBUTE_RECALL_ON_OPEN` 0x40000 or `FILE_ATTRIBUTE_OFFLINE` 0x1000). Every archive reads every file, so opening them would download them all at each changed run (and fail while offline).
+Cloud clients can keep a file's name and size on this computer while its content stays in the cloud until something opens it: iCloud Drive with "Optimize Mac Storage" and File Provider clients such as OneDrive on macOS (a dataless file, `st_flags` bit `SF_DATALESS` 0x40000000), OneDrive Files On-Demand and Known Folder Move on Windows (attributes `FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS` 0x400000, `FILE_ATTRIBUTE_RECALL_ON_OPEN` 0x40000 or `FILE_ATTRIBUTE_OFFLINE` 0x1000). Every complete copy reads every file, so opening them would download them all at each changed run (and fail while offline).
 
-The walk reads these bits from the entry's own metadata, which does not download anything, and a version 2 run never opens such a file: it is listed in the index without content (no `h`) and not counted as skipped. Every run reports them: the run summary ends with ", N online-only files not backed up" and the set shows a warning ("N online-only files not backed up") while there are any; a notification follows only when their number grows. Activity adds a warning when an archive is saved or the number changes, "N files in Documents are online-only (kept in the cloud, not on this computer), so they were not downloaded and are not in this backup. To back them up, make them available on this computer (in OneDrive: Always keep on this device; in iCloud Drive: Keep Downloaded)", with the list. It never makes a run write an archive by itself (step 4). Retention keeps no older copy for it: its content is in the user's cloud account with that service's own version history, and protecting the last copy of each file would keep one more full archive for every day on which some file went online-only (OneDrive Storage Sense, macOS evicting File Provider files), without limit. A copy saved earlier stays only as long as retention keeps its archive. When the file is on this computer again (opened, or "Always keep on this device"), the next run stores it. Version 1 vaults are unchanged: they read only files whose size or time changed, and a file that cannot be read keeps its previous entry.
+The walk reads these bits from the entry's own metadata, which does not download anything, and a version 2 run never opens such a file: it is listed in the index without content (no `h`) and not counted as skipped. (In a changes version, one whose size and time are those in the base is marked instead: its content is in the backup, and it is not reported.) Every run reports them: the run summary ends with ", N online-only files not backed up" and the set shows a warning ("N online-only files not backed up") while there are any; a notification follows only when their number grows. Activity adds a warning when an archive is saved or the number changes, "N files in Documents are online-only (kept in the cloud, not on this computer), so they were not downloaded and are not in this backup. To back them up, make them available on this computer (in OneDrive: Always keep on this device; in iCloud Drive: Keep Downloaded)", with the list. It never makes a run write an archive by itself (step 4). Retention keeps no older copy for it: its content is in the user's cloud account with that service's own version history, and protecting the last copy of each file would keep one more full archive for every day on which some file went online-only (OneDrive Storage Sense, macOS evicting File Provider files), without limit. A copy saved earlier stays only as long as retention keeps its archive. When the file is on this computer again (opened, or "Always keep on this device"), the next run stores it. Version 1 vaults are unchanged: they read only files whose size or time changed, and a file that cannot be read keeps its previous entry.
 
 ### Retention
 
-Only versions whose index decrypts count; other files in `archives/` (sync conflict copies, planted files) are never listed, never the newest and never deleted.
+Only versions whose index decrypts count; other files in `archives/` (sync conflict copies, planted files) are never listed, never the newest and never deleted. In a version 3 vault complete copies and changes versions count alike here, and more rules say when a complete copy may go: see "Deletion" in "Format v3".
 
 - Always keep the 2 newest archives dated at most 10 minutes past the run's clock (the baseline and the version before it). A version dated later (a clock that was ahead once, see "Snapshot index") is kept until real time reaches it, and counts neither among the 2 newest nor as a day's newest.
 - Within `retention_days`: keep the newest archive of each calendar day (local time of the writing device).
 - Also keep, for anything this run could not read (a locked file, an unreadable folder, a source folder that is missing, e.g. an unplugged drive) and every file the newest version lists without content because it could not be opened, the newest other version that holds it, so its last copy never ages out while it cannot be read. A version holds a file when it stores it with content, and a folder when it stores a file or link below it (every version written while a folder cannot be read still lists the folder itself). Online-only files are not protected (see "Online-only cloud files"). This is looked up only when a version is due for deletion.
 - Delete the rest, the index first and then its archive.
-- `retention_days` 0 keeps everything. New sets default to 7 days, because every archive is a full copy (7 for new installs; an install upgraded from 1.0.x keeps the default saved in its settings, 30 unless the user changed it).
+- `retention_days` 0 keeps everything. New sets default to 7 days, because by default every archive is a complete copy (7 for new installs; an install upgraded from 1.0.x keeps the default saved in its settings, 30 unless the user changed it).
 - So 7 days with a run every hour keeps about 9 archives: the newest of each of the 8 calendar days the 7-day window touches, plus the second newest. The app says "keeps one per day for the last 7 days, plus the two newest".
 
-There is no garbage collection: an archive belongs to exactly one version.
+There is no garbage collection. In a version 2 vault an archive belongs to exactly one version. In a version 3 vault a complete copy may also serve the changes versions that name it.
 
 ### Restore
 
 - List versions from the indexes (no archive is read); browse from an index, as v1.
-- Restore selected entries in one pass over the version's archive: folders and links come from the index (as v1), files from the archive. Every archive entry is checked against the index entry expected next (a name, type, size or link target that differs is damage and ends the pass there). Selected files go through every v1 rule: path validation, Original-location guard (see "Restore" above), keep both or replace, identical files skipped, temp file readable by the owner only, SHA-256 checked against `h`, then times, modes and attributes. A copy marked `c` never replaces an existing file (it is kept next to it, with a note), and files listed without content are not restored (one note says how many). Small files (up to 256 KB) are written by a few worker threads (at most 64 queued, about 16 MB); larger ones stream straight from the archive into their temp file. The pass ends after the last selected file, and progress counts archive bytes read.
-- A missing archive fails the restore with "The archive for this version is not in the backup folder. If the folder is still syncing, wait for it to finish, then try again." The published recovery tool (0.1.4 and later) also names the newest older version that can be restored now. A damaged one restores everything before the damage and reports the rest.
+- Restore selected entries in one pass over each archive the selection needs (for a changes version its own first, then its base's): folders and links come from the index (as v1), files from the archive. Every archive entry is checked against the entry expected next in that archive's own index (a name, type, size or link target that differs is damage and ends the pass there). Selected files go through every v1 rule: path validation, Original-location guard (see "Restore" above), keep both or replace, identical files skipped, temp file readable by the owner only, SHA-256 checked against `h`, then times, modes and attributes. A copy marked `c` never replaces an existing file (it is kept next to it, with a note), and files listed without content are not restored (one note says how many). Small files (up to 256 KB) are written by a few worker threads (at most 64 queued, about 16 MB); larger ones stream straight from the archive into their temp file. A pass ends after its last selected file, and progress counts archive bytes read.
+- A missing archive fails the restore with "The archive for this version is not in the backup folder. If the folder is still syncing, wait for it to finish, then try again." The published recovery tool (0.1.4 and later) also names the newest older version that can be restored now. The app from 2.1 names one too: the newest older one or, when no older one can be used, the newest of the others. One that is on this computer goes before one that is in the cloud only ("The version from <date> can be restored now.", or another line when the only one it finds is in the cloud only or there is none). A damaged one restores everything before the damage and reports the rest.
+- For a changes version everything the selection needs is looked at before the first file is written: its own archive must be there with the recorded size, and the base must pass the checks in "Format v3". Otherwise nothing is restored, and the app says why, with the date of the base in local time:
+  - own archive of another size: "The archive for this version is damaged or not complete, so nothing was restored. If the folder is still syncing, wait for it to finish, then try again."
+  - own archive with a bad header (this can also be a complete copy): "The archive for this version is damaged, so nothing could be restored from it."
+  - index or archive of the base missing: "This version holds only what changed since the complete copy from <date>, and that copy is not in the backup folder. Nothing was restored. If the folder is still syncing, wait for it to finish, then try again."
+  - archive of the base of another size or with a bad header, or its index damaged: "This version holds only what changed since the complete copy from <date>, and that copy is damaged or not complete. Nothing was restored. If the folder is still syncing, wait for it to finish, then try again."
+  - another copy under that name: "This version holds only what changed since the complete copy from <date>, and the copy in the backup folder is not that one. Nothing was restored."
+  - base kept in the cloud only and not downloaded: "This version needs the complete copy from <date>, which is kept in the cloud only and could not be downloaded. Nothing was restored. Check that <the sync app> is running and connected, then try again."
+- When some of the selected files can still be had, the user may ask for them: "Restore what is here" in the app, `--partial` in the recovery tool (0.2.0 and later). Every file that could not be restored is then counted and reported. Damage in one of the two archives does not stop the other one from being read.
 
 ### Verify
 
 - After every run, before the archive is moved in (step 7 above, always on for version 2).
-- "Verify backup" reads the newest version's archive (picked like the baseline, step 2 of the run) completely in the same way and reports damaged or unchecked files by path. A damaged or missing newest archive makes the next run write a complete new one even when nothing changed.
+- "Verify backup" reads everything the newest version needs (picked like the baseline, step 2 of the run) completely in the same way and reports damaged or unchecked files by path: its archive and, for a changes version, then the base's archive against the base's index, with its size and SHA-256, and then every marked entry against the base's index. When any of it is damaged or missing, the next run writes a new complete copy even when nothing changed. An archive that is missing or has another size than recorded is reported, but not remembered as damaged: every run sees that by itself, and the file may come back whole.
+- Every run, also one that finds nothing changed, looks whether the newest version's archive and its base's are there with the recorded size, and whether the base's index is the recorded one. This opens no archive.
 
 ### Known-answer vectors
 
-`tests/fixtures/vault-test-vectors.json` (the vectors published with this format) has a `v2` section: `vault.bbv` version 2, the kind 3 header, a tiny archive (its tar stream, the zstd bytes our writer produced, the encrypted file) and its index. The app checks them with its own engine and with a separate Node.js implementation; backupbase-restore checks them in `tests/vectors.rs`. The zstd bytes are stored, not recomputed: another zstd version may compress differently, which is allowed; what is frozen is the tar stream, the encryption of the stored bytes, and that they decompress to the tar stream.
+`tests/fixtures/vault-test-vectors.json` (the vectors published with this format) has a `v2` section: `vault.bbv` version 2, the kind 3 header, a tiny archive (its tar stream, the zstd bytes our writer produced, the encrypted file) and its index. A `v3` section has a changes version whose base is the version in the `v2` section: `vault.bbv` version 3, its archive (tar stream, stored zstd bytes, encrypted file) and its index. The app checks them with its own engine and with a separate Node.js implementation; backupbase-restore checks them in `tests/vectors.rs`. The zstd bytes are stored, not recomputed: another zstd version may compress differently, which is allowed; what is frozen is the tar stream, the encryption of the stored bytes, and that they decompress to the tar stream.
+
+## Format v3: versions that hold only what changed
+
+Version 3 (app 2.1 and later) is version 2 plus one more kind of version. A vault of version 3 may hold both kinds, in any order:
+
+- a **complete copy**: exactly a version 2 version. Its index has `"v": 1` and `"layout": "archive"`, its archive holds every stored file.
+- a **changes version**: its archive holds only the files that differ from one earlier complete copy, its **base**. Its index still lists every file and folder of the version and says for each file where its content is.
+
+A changes version needs its base and nothing else. A base is always a complete copy, never a changes version, so no version ever needs more than two archives and there is no chain. Restoring a changes version takes four files: its own `.bbs` and `.bba`, and the base's `.bbs` and `.bba`.
+
+Cryptography, the key wrap, `writer.json`, the encrypted file format, names, the archive's encoding (kind 3, zstd, tar rules) and the folder layout (`archives/`) are those of version 2.
+
+### vault.bbv in version 3
+
+```json
+{ "format": "backupbase-vault", "version": 3, "layout": "archive", "vault_id": "...", "name": "Documents", "created_at": "...", "created_by": { ... }, "kdf": { ... }, "wrapped_key": { ... } }
+```
+
+- Only `version` differs from a version 2 header. No key changes and no passcode is needed for the change, because the key wrap covers only the vault id.
+- A new vault is written as version 2. The app raises it to 3 right before the first changes version of the vault is moved into `archives/`, and never lowers it again.
+- Readers: version 3 with `"archive"` is known; version 3 without a layout is `corrupt`; version 3 with another layout, or a version above 3, is `newer_format`.
+- `version` is not authenticated, and a sync client can bring back an older `vault.bbv`. So a reader that knows version 3 accepts a changes version under a version 2 header too, and a writer that finds a changes version under a version 2 header writes version 3 again.
+- Why the vault is marked and not only the index: a reader or writer of version 2 that does not see a changes version would delete the complete copy it needs, following its own retention. Every released app and tool reads `vault.bbv` first and refuses an unknown version before it writes or deletes a version. (One step of the apps before 2.1 does not look at the version: "Take over" rewrites `writer.json`, and nothing else.)
+- What programs from before version 3 do with such a vault: an app before 2.1 refuses it with `newer_format` ("This backup was made by a newer version of Backup Base. Update the app to open it."). The published recovery tools before 0.2.0 say the same about a newer version and end with exit code 4. Both refuse the whole vault, its complete copies included.
+- Emergency exit, for a reader that knows only version 2: in a **copy** of the vault folder, set `version` back to 2. The complete copies in it are ordinary version 2 versions. The changes versions in it still cannot be read that way: recovery tool 0.1.4 refuses one as "in a newer format than this tool can read" (exit code 4), and 0.1.3 reports it as damaged (exit code 5), although nothing is damaged. Neither restores anything from it. Never do this in the folder that is backed up into.
+
+### The index of a changes version
+
+An encrypted file of kind 2 with `K_snap`, zstd, as in version 2. The JSON is the version 2 index with these differences:
+
+```json
+{
+  "v": 2,
+  "vault_id": "...", "snapshot_id": "20261228T230000Z-5b1c77e0", "created_at": "2026-12-28T23:00:00Z",
+  "layout": "changes",
+  "archive": { "file": "20261228T230000Z-5b1c77e0.bba", "size": 310442118, "sha256": "<64 hex>" },
+  "base": { "snapshot_id": "20261225T230000Z-3fa9c2d1", "size": 12402318848, "sha256": "<64 hex>" },
+  "device": { "id": "...", "name": "...", "os": "macos", "app_version": "2.1.0" },
+  "roots": [ { "id": 0, "path": "/Users/alex/Documents", "name": "Documents" } ],
+  "entries": [
+    { "r": 0, "p": "", "k": "d", "m": 1727276400000, "mode": 493 },
+    { "r": 0, "p": "edited.txt", "k": "f", "s": 12, "m": 1727276500000, "mode": 420, "h": "<64 hex>" },
+    { "r": 0, "p": "same.pdf", "k": "f", "s": 1153433, "m": 1726650000000, "mode": 420, "h": "<64 hex>", "u": true }
+  ],
+  "stats": { ... }
+}
+```
+
+| Field | Type | Meaning |
+|---|---|---|
+| `v` | number, 2 | The index format number of a changes version. A complete copy keeps 1. |
+| `layout` | string, `"changes"` | A complete copy keeps `"archive"`. |
+| `archive` | object, as in version 2 | This version's OWN archive: `file` is `<snapshot_id>.bba`, `size` and `sha256` are those of the encrypted file. |
+| `base` | object, required | The complete copy this version needs. |
+| `base.snapshot_id` | string | Its version id. Its files are `archives/<id>.bba` and `archives/<id>.bbs`. |
+| `base.size` | number | Size in bytes of its encrypted archive, copied from `archive.size` of the base's index. |
+| `base.sha256` | string, 64 lowercase hex | SHA-256 of its encrypted archive, copied from `archive.sha256` of the base's index. |
+| `entries[].u` | boolean, `true` or absent | "Unchanged": the content of this file is in the base's archive, not in this version's. Only on files. Below, a file with `u` is a **marked** file. |
+
+Everything else has the version 2 type and meaning. In particular:
+
+- `s`, `m`, `mode`, `attr` of a marked entry are those of this version. `h` is the hash the base's entry has. A marked entry never has `c`.
+- `stats` counts the whole version: a marked file counts in `files` and `bytes`. `new_files` and `new_bytes` compare with the previous version, as in version 2.
+- A file without `h` is listed but not stored in either archive, as in version 2.
+- `v` stays a number at the top level and `device.app_version` stays where it is: a reader that does not know a later number says from these two which app made the version.
+
+### Three questions about an entry
+
+One set of rules, the same in every writer and reader:
+
+| Question | True when |
+|---|---|
+| Can it be restored from this version? | it is a folder, a link, or a file with `h` |
+| Is it in this version's own archive? | it is a folder, a link, or a file with `h` and without `u` |
+| Is its content in the base? | it is a file with `u` |
+
+### The archive of a changes version
+
+An encrypted file of kind 3 with the version 2 tar rules. It holds one tar entry for each index entry that is "in this version's own archive" (see "Three questions about an entry"), in exactly the index's order. So all folders and links of the version are in it, and only the files stored by this run. It may hold no file at all (files were only deleted), and even no tar entry at all (only single files are backed up and none is stored): the stream is then just the two zero blocks.
+
+### What a reader checks and refuses
+
+Reading the index of version `X`:
+
+1. `v` above 2: `newer_format`, also when the rest does not parse.
+2. `vault_id` is the one in `vault.bbv`, `snapshot_id` is the file's name, and `archive` is as in version 2. Else `corrupt`.
+3. `v` 1: `layout` is `"archive"` and there is no `base`. `v` 2: `layout` is `"changes"` and there is a `base`. Any other combination is `corrupt`.
+4. `base.snapshot_id` is a valid version id and sorts before `snapshot_id` (byte order of the two strings); `base.sha256` is 64 hex characters. Else `corrupt`.
+5. When the entries are read: `u` only in a `v` 2 index, only on a file that has `h` and `s`, never together with `c`. Else `corrupt`.
+6. A changes index in a version 1 vault is `corrupt`.
+
+Before content is read from the base, the reader reads the base's own index and checks:
+
+7. it reads, and it is a complete copy (`v` 1, `"archive"`). A reader never follows a second step.
+8. its `archive.size` and `archive.sha256` equal `base.size` and `base.sha256`. Otherwise the copy in the folder is not the one this version was made from.
+9. its `roots` equal this version's `roots` (ids, paths, names, order).
+10. for every marked entry it needs: the base's index has an entry with the same `r` and `p` that is a file with `h`, without `c`, with the same `s` and `h`.
+11. the base's archive is there and has `base.size` bytes. (Its SHA-256 is compared only by a reader that reads it to the end: a verify, not a restore.)
+
+One exception to checks 7 to 10, only for a reader that was told to restore what is there although the version is not whole: when the base's index is missing, damaged, not the recorded one or cannot be read, it may read the base's archive without it. It then takes each tar entry by name, uses a file only when its name and size are those of a marked entry, and checks its bytes against that entry's `h` as always. The hash protects the content; what is lost is the check that nothing is missing, so the reader itself reports every marked file that did not turn up. Such a reader may also read an archive of another size than recorded (check 11), as far as it goes.
+
+Reading the base's archive follows the **base's** index: every tar entry must match the entry of the base's index expected next, as for any complete copy. The changes index cannot be used for this, because the base also holds files that were changed or deleted since. The bytes of each file are checked against `h` of the changes version's entry. Paths, times, modes and attributes come from the changes version's entry only.
+
+An archive swapped for another one of the same vault decrypts, because all archives of a vault share a key. What refuses it is the match against the index in order and the SHA-256 of each file. A reader must keep both. It must also keep a list of the files it still wants and, when the archive ends or the pass stops, report each one that did not arrive: an index can list one path twice.
+
+A writer lists a path once (the app from 2.1 does). A reader that meets a path more than once in an index takes the entry listed last or keeps both files, and does not report damage for that alone. Marked entries that are equal in `r`, `p`, `s` and `h` count as one.
+
+### What a writer does
+
+1. **Which files are marked.** A file is marked when the base's index has an entry with the same `r` and `p` that is a file with `h` and without `c`, and its `s` and `m` equal what the walk found now. Mode and attributes do not matter. The comparison is always with the base, never with the previous version. Where the system keeps a time of the last change that programs cannot set (`ctime` on macOS), that time must also not be later than the base's `created_at`; if it is, the file is stored again even when size and time are equal. This last test does not apply to a file that is online-only now.
+2. So "changed" means that size or time differs or, on macOS, that anything about the file was changed since the base was started, also when a program put the old time back. On a system without such a time, a file whose content changed while its size and time stayed the same is found by the next complete copy, not before. A file that was only touched, moved, renamed, tagged or given other permissions is stored again.
+3. A marked file is not opened. This holds also for a file that is online-only (size and time decide) or locked: its content is in the base. A file that must be stored and cannot be opened is listed without `h`, as in version 2, also when an older copy of it is in the base.
+4. A base is chosen only among complete copies whose `roots` equal this run's.
+5. The name of a changes version is never more than 8 days later than the name of its base. (The app starts a new complete copy after 7 days, see "When a new complete copy is saved".) Deletion relies on this rule (see "Deletion").
+6. The order on the disk: `vault.bbv` version 3, then the own archive, then the index. A crash after the first step leaves a version 3 vault that holds only complete copies, which is normal.
+
+### When a new complete copy is saved
+
+For information, not a rule for readers: a reader takes each version as its index describes it. For each backup set the user chooses whether every run that finds changes saves a complete copy (the default) or only what changed. The base of a new changes version is the newest version when that is a complete copy, otherwise the base that the newest version names. With the second choice, app 2.1 still saves a complete copy when any of these is true:
+
+- there is no earlier version;
+- something the newest version needs (its own archive, or the index or archive of its base) is missing or known to be damaged, an archive has another size than recorded, or the base's index is damaged or not the recorded one;
+- the roots of the newest version are not those of this run;
+- the base is dated more than 10 minutes past the run's clock, or the new version's name would not sort after the base's name;
+- the base is 7 days old, or as old as `retention_days` when that is fewer than 7 days and not 0. One hour is taken off this limit, so a daily run that starts a little earlier than the week before still counts;
+- the base's index lists no data, or the files this run would store are together more than one third of the base's data (`stats.bytes`). A file that the base lists without `h` and that still cannot be opened is left out of this sum.
+
+When the newest version is a changes version, a read error on its base (a disk or network problem) is not damage and is no reason for a complete copy. A run that would have to build on that base then ends with an error and writes nothing. A run that finds nothing changed, or that saves a complete copy for another reason, goes on. An own archive of the newest version that cannot be looked at counts as missing.
+
+A run that finds nothing changed writes nothing, however old the base is.
+
+### Deletion
+
+These rules are for a vault that is version 3 or holds a changes version, for which the app remembers one (rule 5), or whose `vault.bbv` cannot be read at that moment. Every other vault deletes as version 2 does.
+
+Rule: **an index or archive of a complete copy is deleted only when no changes version that names it as its base has its index in `archives/`.** (One limit is known, see the end of this section.) Retention picks the versions to keep as in version 2, for both kinds alike. Then:
+
+1. Delete every changes version that is not kept, each one index first, then archive. One whose index could not be deleted is still there, so it keeps its base.
+2. A complete copy that retention would delete stays while the index of any changes version that names it is still there. It stays a whole version that can be restored.
+3. Flush the `archives/` folder, also when step 1 deleted nothing this time, then delete the other complete copies that are not kept, each one index first, then archive. When the flush fails, no complete copy is deleted in that run. (A disk that cannot flush a folder at all does not count as a failure.) The two newest complete copies whose archive is there with the recorded size are always kept, because a changes version and its base are one point of failure. That holds whatever is known about damage in them, because what is known can be out of date. In addition, the two newest of those that are not known to be damaged are always kept. (Copies dated more than 10 minutes past the run's clock do not count here.)
+4. An archive without an index (see "Format v2") is not removed while a changes version names it, while it is the own archive of a changes version the app remembers (rule 5: its index may only be late), or while rule 5 keeps complete copies of its date.
+5. A changes version whose index is missing or cannot be read for the moment still needs its base.
+   - The app remembers the base of every changes version that a backup run of this vault has written or read, and that base stays as if the version could be read. It forgets a version when it has deleted it, or when the version is older than `retention_days` and its index is missing or damaged.
+   - For one it does not remember: when an index with a valid name is there and cannot be read, the version it stands for may be a changes version whose base is unknown. When that version is dated inside `retention_days` (also when it is not the newest of its day), or when retention would keep a version of that date, complete copies dated in the 8 days before it are not deleted.
+   - When an index says a newer format, no complete copy is deleted in that run, whatever the date.
+6. A version whose own archive, or the archive of its base, is missing, has another size or is known to be damaged, or whose base has an index that is missing, damaged or not the recorded one, does not count as one of the versions retention keeps. It is deleted when retention over all versions, broken ones included, would delete it, not earlier. For a file this run could not read (see "Retention" in "Format v2"), it does not count as the holder of the last copy when the content is in a bad archive. When a version newer than that holder has the file in an archive that is there with the recorded size and only known to be damaged, the newest such version stays as well, because what is known can be out of date. When no other version holds that file, the newest version that has it in a bad archive stays.
+
+Known limit: a changes version that is out of the folder, or whose index is damaged, when its date passes `retention_days` is forgotten. From then on an index that cannot be read keeps no complete copy, unless retention would keep a version of that date. So the base can be deleted while the version is away, and also while its damaged index is in the folder. When a good index comes back later, the files the version has in its base cannot be restored. This concerns only versions older than `retention_days`, which retention normally deletes anyway.
+
+### When a base is missing or damaged
+
+- Archive missing: the files stored in the changes version's own archive can still be restored; the marked ones cannot.
+- Index missing, damaged or not the recorded one, archive there: a normal restore refuses; a reader told to restore what is there reads the archive by name (see "What a reader checks and refuses").
+- Damaged part way: everything before the damage can be restored, and the rest is reported, as for any archive.
+- The next backup run writes a complete copy when the newest version needs that base (it never builds on a base that is missing, has another size, or is known to be damaged).
+
+What the app knows about damage is kept in its own settings on the computer that backs up, not in the vault:
+
+- An archive is noted as damaged when it is there with the recorded size and "Verify backup" finds damage in it, and when a restore of this computer's own backup meets damage in it. For a restore, both the file it opened, at that moment, and the file that has the name when the damage is met must have the recorded size, because a sync client can put the whole file in the place of a half synced one meanwhile. This holds for every vault with archives, version 2 too, so the first changes version is not built on a copy that is known to be bad. A read error, and an archive that is missing or has another size than recorded (one that is still syncing, for example), are not noted: every run, every restore and the deletion see those by themselves.
+- When "Verify backup" finds no damaged archive, and the base's archive and index look like the recorded ones, but the two indexes do not fit together (a marked entry, or the roots), it notes the changes version itself, so that the next run writes a complete copy. When the roots differ, the base's archive is not read. A base that was missing when the verify looked for it, and arrived while the verify was running, was not compared, so nothing is noted then.
+- A noted archive is forgotten when "Verify backup" reads it completely and finds it good. A noted changes version is forgotten only when its index was also compared with that of its base and fits, because the note can be about that. A backup run also forgets it when neither its archive nor its index is in the folder, no changes version the app remembers is that version or needs it, and it is not newer than the newest version the run found or wrote. (A newer one can come back and be the newest again, so its note stays until a newer version is written.) An archive that is only gone for the moment is not enough, because a sync client can take a damaged file away and bring the same file back.

@@ -1,11 +1,12 @@
 //! Known-answer vectors from FORMAT.md (tests/fixtures/vault-test-vectors.json, a copy of the
-//! vectors published with the format). The v2 archive and index bytes were produced by the
+//! vectors published with the format). The v2 and v3 archive and index bytes were produced by the
 //! Backup Base app, so decrypting and restoring them checks this reader against the real writer.
 
 mod common;
 
 use std::fs;
 use std::io::Read;
+use std::path::{Path, PathBuf};
 
 use bbrestore::crypto;
 use bbrestore::stream::{self, Decryptor, Header, Zstd};
@@ -214,6 +215,133 @@ fn v2_vector_vault_restores_with_the_tool() {
 
     let wrong = common::run_with(&["files", vault.to_str().unwrap()], "wrong passcode");
     assert_eq!(wrong.status.code(), Some(3));
+}
+
+/// The vectors file is a copy of the app's. The app's is not part of the public repository, so there
+/// is nothing to compare there.
+#[test]
+fn the_vectors_are_those_of_the_format() {
+    let product = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+    let theirs = product.join("docs/vault-test-vectors.json");
+    if !theirs.exists() {
+        assert!(!product.join("app/core").exists(), "docs/vault-test-vectors.json is missing");
+        return;
+    }
+    let ours = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/vault-test-vectors.json");
+    assert!(fs::read(ours).unwrap() == fs::read(theirs).unwrap(), "copy docs/vault-test-vectors.json to recovery/tests/fixtures/");
+}
+
+/// The v3 vector as a real vault folder: the header of the v3 section, and the files of both
+/// versions.
+fn v3_vault(v: &Value, tmp: &Path) -> PathBuf {
+    let vault = tmp.join("Backup Base").join("Documents");
+    fs::create_dir_all(vault.join("archives")).unwrap();
+    fs::write(vault.join("vault.bbv"), serde_json::to_vec(&v["v3"]["vault_bbv"]["json"]).unwrap()).unwrap();
+    for part in [&v["v2"], &v["v3"]] {
+        let id = s(&part["index"]["snapshot_id"]);
+        fs::write(vault.join("archives").join(format!("{id}.bbs")), hex_decode(s(&part["index"]["encrypted_hex"]))).unwrap();
+        fs::write(vault.join("archives").join(format!("{id}.bba")), hex_decode(s(&part["archive"]["encrypted_hex"]))).unwrap();
+    }
+    vault
+}
+
+/// Every path below `dir`, with `/`, sorted.
+fn tree(dir: &Path) -> Vec<String> {
+    fn walk(dir: &Path, prefix: &str, out: &mut Vec<String>) {
+        for e in fs::read_dir(dir).unwrap() {
+            let e = e.unwrap();
+            let p = format!("{prefix}{}", e.file_name().to_str().unwrap());
+            if e.file_type().unwrap().is_dir() {
+                walk(&e.path(), &format!("{p}/"), out);
+            }
+            out.push(p);
+        }
+    }
+    let mut out = Vec::new();
+    walk(dir, "", &mut out);
+    out.sort();
+    out
+}
+
+/// The version of the v3 section holds only what changed since the one of the v2 section. The tool
+/// restores exactly the files the section lists, with the times and modes of the changed version.
+#[test]
+fn v3_vector_vault_restores_with_the_tool() {
+    let v = vectors();
+    let v3 = &v["v3"];
+    let tmp = tempfile::tempdir().unwrap();
+    let vault = v3_vault(&v, tmp.path());
+    let (id, base) = (s(&v3["index"]["snapshot_id"]), s(&v3["base_snapshot_id"]));
+    let pass = s(&v3["vault_bbv"]["passcode"]);
+
+    let h = VaultHeader::read(&vault).unwrap();
+    assert_eq!(h.version, 3);
+    let keys = h.unlock(pass).unwrap();
+    assert_eq!(crypto::hex(&keys.data[..]), s(&v3["archive"]["k_data_hex"]));
+
+    // The archive is the stored tar stream, and the index the stored text.
+    let (hd, zst) = decrypt_all(&keys.data, stream::KIND_ARCHIVE, &hex_decode(s(&v3["archive"]["encrypted_hex"]))).unwrap();
+    assert!(hd.zstd);
+    let mut tar = Vec::new();
+    Zstd::new(&zst[..], stream::MAX_WINDOW_ARCHIVE).read_to_end(&mut tar).unwrap();
+    assert_eq!(crypto::hex(&tar), s(&v3["archive"]["tar_hex"]));
+    let (_, json) = decrypt_all(&keys.snap, stream::KIND_INDEX, &hex_decode(s(&v3["index"]["encrypted_hex"]))).unwrap();
+    assert_eq!(json, s(&v3["index"]["plaintext"]).as_bytes());
+
+    let list = common::run_with(&["list", tmp.path().join("Backup Base").to_str().unwrap()], pass);
+    let out = common::stdout(&list);
+    assert!(list.status.success(), "{out}{}", common::stderr(&list));
+    let line = out.lines().find(|l| l.trim_start().starts_with(id)).unwrap_or_else(|| panic!("{out}"));
+    assert!(line.contains("4 files") && line.ends_with(&format!("  (only what changed since {base})")), "{out}");
+
+    let ver = common::run_with(&["verify", vault.to_str().unwrap(), "--all"], pass);
+    let out = common::stdout(&ver);
+    assert_eq!(ver.status.code(), Some(0), "{out}");
+    assert!(out.contains("OK: 4 files (79 B)") && out.contains("OK: 3 files (33 B)"), "{out}");
+
+    // The newest version is the one with only what changed.
+    let to = tmp.path().join("out");
+    let r = common::run_with(&["restore", vault.to_str().unwrap(), "--to", to.to_str().unwrap()], pass);
+    assert_eq!(r.status.code(), Some(0), "{}{}", common::stdout(&r), common::stderr(&r));
+    let root = to.join("Documents");
+    let files = v3["restored"].as_array().unwrap();
+    let mut want: Vec<String> = files.iter().map(|f| s(&f["path"]).to_string()).collect();
+    want.push("Docs".into());
+    #[cfg(unix)]
+    want.push("link".into());
+    want.sort();
+    let mut got = tree(&root);
+    // Windows makes a link only where the user may.
+    #[cfg(windows)]
+    got.retain(|p| p != "link");
+    got.sort();
+    assert_eq!(got, want);
+    assert!(files.iter().any(|f| s(&f["from"]) == "base") && files.iter().any(|f| s(&f["from"]) == "own"));
+    for f in files {
+        let p = root.join(s(&f["path"]));
+        assert_eq!(fs::read(&p).unwrap(), s(&f["plaintext"]).as_bytes(), "{}", p.display());
+        let md = fs::metadata(&p).unwrap();
+        assert_eq!(filetime::FileTime::from_last_modification_time(&md).unix_seconds(), f["m"].as_i64().unwrap() / 1000, "{}", p.display());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(u64::from(md.permissions().mode() & 0o777), f["mode"].as_u64().unwrap(), "{}", p.display());
+        }
+    }
+    #[cfg(unix)]
+    assert_eq!(fs::read_link(root.join("link")).unwrap().to_str().unwrap(), "Docs/hello.txt");
+
+    // The complete copy is still a version of its own, as in the v2 section.
+    let to = tmp.path().join("complete");
+    let r = common::run_with(&["restore", vault.to_str().unwrap(), "--to", to.to_str().unwrap(), "--version", base], pass);
+    assert_eq!(r.status.code(), Some(0), "{}{}", common::stdout(&r), common::stderr(&r));
+    assert_eq!(fs::read(to.join("Documents/empty.txt")).unwrap(), b"");
+    assert!(to.join("Documents").join(s(&v3["gone"][0])).exists());
+
+    // Without the base it cannot be restored, so the check above did read two archives.
+    fs::remove_file(vault.join("archives").join(format!("{base}.bba"))).unwrap();
+    let r = common::run_with(&["restore", vault.to_str().unwrap(), "--to", tmp.path().join("no").to_str().unwrap()], pass);
+    assert_eq!(r.status.code(), Some(4), "{}{}", common::stdout(&r), common::stderr(&r));
 }
 
 #[test]

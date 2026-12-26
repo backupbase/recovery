@@ -27,7 +27,7 @@ Usage:
   backupbase-restore list <folder>
   backupbase-restore files <backup> [--version <id|latest>] [--path <path>]
   backupbase-restore restore <backup> --to <folder> [--version <id|latest>]
-                             [--path <path>]... [--keep-both]
+                             [--path <path>]... [--keep-both] [--partial]
   backupbase-restore verify <backup> [--version <id|latest> | --all]
   backupbase-restore help <command>
 
@@ -52,7 +52,8 @@ Exit codes:
   3    wrong passcode
   4    no backup, version or path found, or the backup needs a newer version
   5    damage found: some files could not be restored or verified, or a
-       version could not be read (restore and files then use an older one)
+       version could not be read (restore and files then use an older one),
+       or --partial was needed
   6    the restore finished, but some items were skipped (they are listed)
   130  stopped with Ctrl+C
 
@@ -63,7 +64,8 @@ const HELP_LIST: &str = "backupbase-restore list <folder> [--passcode-file <file
 
 Shows the backups in <folder> (or <folder> itself when it is a backup): name,
 format, when and by which app version it was made, and its versions with
-their date, number of files and size.
+their date, number of files and size. A version that holds only what changed
+names the complete copy it needs; both must stay in the folder.
 
 Listing versions needs the passcode of each backup. You are asked once per
 backup (press Enter to skip one). BB_PASSCODE or --passcode-file is tried on
@@ -88,7 +90,8 @@ that can be read is listed, with a warning, and the exit code is 5.
 ";
 
 const HELP_RESTORE: &str = "backupbase-restore restore <backup> --to <folder> [--version <id|latest>]
-                           [--path <path>]... [--keep-both] [--passcode-file <file>]
+                           [--path <path>]... [--keep-both] [--partial]
+                           [--passcode-file <file>]
 
 Restores one version (the latest by default) into <folder>, as
 <folder>/<backed-up folder name>/... Use --path (more than once if you like)
@@ -115,6 +118,17 @@ everything that would go in it, and listed (exit code 6). Choose a folder
 outside your cloud folder: this tool cannot know which folders your sync app
 uploads.
 
+A version that holds only what changed also needs the complete copy that
+\"list\" shows next to it. Both are found by themselves. Before anything is
+written, the tool checks that what is needed is there, has the recorded size
+and a readable index, and is the right copy. If not, nothing is restored, and
+the message says what is wrong. Add --partial to restore what is in the folder
+when part of the version is missing: the files that cannot be had are listed,
+and the exit code is 5.
+
+Damage inside an archive is found only while it is read: the files before it
+are restored, the rest is listed, and the exit code is 5.
+
 Without --version, when the newest version cannot be read, the newest one
 that can be read is restored, with a warning, and the exit code is 5. When its
 archive is not in the folder yet (the folder may still be syncing), nothing is
@@ -130,9 +144,11 @@ const HELP_VERIFY: &str = "backupbase-restore verify <backup> [--version <id|lat
                           [--passcode-file <file>]
 
 Decrypts everything a version stores and checks every file's SHA-256, without
-writing anything. Checks the latest version by default, or every version
-with --all. Exit code 5 when a problem is found, including a newer version
-whose index cannot be read (the latest readable version is then checked).
+writing anything. For a version that holds only what changed, the complete copy
+it needs is read to its end too. Checks the latest version by default, or every
+version with --all (each complete copy is then read once). Exit code 5 when a
+problem is found, including a newer version whose index cannot be read (the
+latest readable version is then checked).
 ";
 
 #[derive(Default)]
@@ -143,6 +159,7 @@ struct Args {
     paths: Vec<String>,
     to: Option<OsString>,
     keep_both: bool,
+    partial: bool,
     all: bool,
     no_passcode: bool,
     passcode_file: Option<OsString>,
@@ -185,6 +202,7 @@ fn parse(argv: Vec<OsString>) -> Result<Args> {
             "--to" => a.to = Some(value(&mut it)?),
             "--passcode-file" => a.passcode_file = Some(value(&mut it)?),
             "--keep-both" => a.keep_both = true,
+            "--partial" => a.partial = true,
             "--all" => a.all = true,
             "--no-passcode" => a.no_passcode = true,
             _ => return Err(usage(format!("Unknown option {name}. Run \"backupbase-restore --help\"."))),
@@ -202,6 +220,9 @@ fn one_path(a: &Args, what: &str) -> Result<PathBuf> {
 }
 
 fn allow(a: &Args, version: bool, paths: bool, to: bool, keep_both: bool, all: bool, no_pass: bool) -> Result<()> {
+    if a.partial && a.cmd != "restore" {
+        return Err(usage(format!("--partial does not apply to \"{}\". Run \"backupbase-restore help {}\".", a.cmd, a.cmd)));
+    }
     let bad = [(a.version.is_some() && !version, "--version"), (!a.paths.is_empty() && !paths, "--path"), (a.to.is_some() && !to, "--to"), (a.keep_both && !keep_both, "--keep-both"), (a.all && !all, "--all"), (a.no_passcode && !no_pass, "--no-passcode")];
     if let Some((_, opt)) = bad.iter().find(|(b, _)| *b) {
         return Err(usage(format!("{opt} does not apply to \"{}\". Run \"backupbase-restore help {}\".", a.cmd, a.cmd)));
@@ -219,10 +240,10 @@ fn open(dir: &Path, a: &Args) -> Result<(VaultHeader, vault::Keys)> {
 }
 
 fn format_line(h: &VaultHeader) -> &'static str {
-    if h.version == 1 {
-        "version 1 (one encrypted file per file)"
-    } else {
-        "version 2 (one encrypted archive per run)"
+    match h.version {
+        1 => "version 1 (one encrypted file per file)",
+        2 => "version 2 (one encrypted archive per run)",
+        _ => "version 3 (encrypted archives, some with only what changed)",
     }
 }
 
@@ -292,13 +313,17 @@ fn cmd_list(a: &Args) -> Result<i32> {
         for id in ids.iter().rev() {
             match h.read_index(&keys, id, false) {
                 Ok(idx) => {
-                    let missing = h.version == 2 && idx.archive.as_ref().is_some_and(|ar| !h.index_dir().join(&ar.file).is_file());
+                    let mut note = idx.base.as_ref().map(|b| format!("  (only what changed since {})", b.snapshot_id)).unwrap_or_default();
+                    if idx.archive.is_some() && !h.archive_path(id).is_file() {
+                        note.push_str("  (archive missing)");
+                    } else if idx.base.as_ref().is_some_and(|b| !h.archive_path(&b.snapshot_id).is_file() || !h.index_path(&b.snapshot_id).is_file()) {
+                        note.push_str("  (its complete copy is missing)");
+                    }
                     lines.push(format!(
-                        "    {id}  {}  {:>15}  {:>9}{}",
+                        "    {id}  {}  {:>15}  {:>9}{note}",
                         text::id_date(id),
                         plural(idx.stats.files, "file", "files"),
-                        bytes(idx.stats.bytes),
-                        if missing { "  (archive missing)" } else { "" }
+                        bytes(idx.stats.bytes)
                     ));
                 }
                 Err(e) if e.kind == Kind::Corrupt => unreadable.push(format!("{id}.bbs")),
@@ -429,7 +454,7 @@ fn cmd_files(a: &Args) -> Result<i32> {
                     l.push_str("  [not stored in this version]");
                 } else {
                     files += 1;
-                    total += e.size();
+                    total = total.saturating_add(e.size());
                     if e.incomplete() {
                         l.push_str("  [may be incomplete]");
                     }
@@ -466,7 +491,7 @@ fn cmd_restore(a: &Args) -> Result<i32> {
     let (h, keys) = open(&dir, a)?;
     let (idx, passed) = load_version(&h, &keys, a.version.as_deref())?;
     warn_passed(&passed, &idx.id);
-    let opts = restore::Options { to, prefixes: a.paths.clone(), keep_both: a.keep_both, progress: true };
+    let opts = restore::Options { to, prefixes: a.paths.clone(), keep_both: a.keep_both, partial: a.partial, progress: true };
     stop_on_ctrl_c();
     let rep = restore::restore(&h, &keys, &idx, &opts)?;
     if rep.stopped {
@@ -504,10 +529,17 @@ fn cmd_restore(a: &Args) -> Result<i32> {
     if rep.skipped_below > 0 {
         say!("  ({} inside folders that could not be restored {} skipped.)", plural(rep.skipped_below, "item", "items"), if rep.skipped_below == 1 { "was" } else { "were" });
     }
-    if let Some(d) = &rep.damage {
+    for d in &rep.damage {
         say!("Damage: {d}");
     }
     print_list("Not restored because the backup is damaged:", &rep.damaged);
+    for d in &rep.read_errors {
+        say!("Read error: {d}");
+    }
+    print_list("Not restored because the backup could not be read (try again):", &rep.unread);
+    for (why, files) in &rep.lost {
+        print_list(&format!("{} could not be restored: {why}", plural(files.len() as u64, "file", "files")), files);
+    }
     if !passed.is_empty() {
         say!("Warning: {} newer than this one could not be read, so this is not the newest backup (see the warning above).", plural(passed.len() as u64, "version", "versions"));
         return Ok(EXIT_DAMAGED);
@@ -548,9 +580,10 @@ fn cmd_verify(a: &Args) -> Result<i32> {
         }
         targets.push(idx);
     }
+    let mut checked = verify::Checked::default();
     for idx in &targets {
         say!("{}", version_heading(&h, idx));
-        let rep = verify::verify(&h, &keys, idx, true);
+        let rep = verify::verify(&h, &keys, idx, true, &mut checked);
         if rep.problems.is_empty() {
             say!("  OK: {} ({}) decrypted and matched their SHA-256.", plural(rep.files, "file", "files"), bytes(rep.bytes));
         } else {

@@ -80,6 +80,11 @@ pub fn invalid(message: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message.into())
 }
 
+/// Whether a read failed because the data is damaged (not because of the disk or permissions).
+pub fn is_damage(e: &io::Error) -> bool {
+    matches!(e.kind(), io::ErrorKind::InvalidData | io::ErrorKind::UnexpectedEof)
+}
+
 /// A short, plain reason for an I/O error (no raw OS text for the common cases).
 pub fn reason(e: &io::Error) -> String {
     match e.kind() {
@@ -104,7 +109,7 @@ pub fn reason(e: &io::Error) -> String {
 /// Maps an I/O error while reading a backup file: damage stays damage, the rest is I/O.
 pub fn from_read(e: io::Error, what: &str, path: &Path) -> Error {
     match e.kind() {
-        io::ErrorKind::InvalidData | io::ErrorKind::UnexpectedEof => corrupt(format!("{what} {} is damaged: {}", display(path), e)),
+        _ if is_damage(&e) => corrupt(format!("{what} {} is damaged: {}", display(path), e)),
         io::ErrorKind::NotFound => not_found(format!("{what} {} is missing.", display(path))),
         _ => Error::new(Kind::Io, format!("Could not read {what} {}: {}.", display(path), reason(&e))),
     }

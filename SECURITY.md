@@ -10,7 +10,7 @@ We confirm that we received your report, keep you informed while we fix it, and 
 
 ## Supported versions
 
-Fixes go into the latest release. Older releases keep working for restores, since the format does not change under them; upgrade to get fixes.
+Fixes go into the latest release. Older releases keep restoring the formats they know; a backup that saves only what changed needs 0.2 or later. Upgrade to get fixes.
 
 ## Checking a download
 

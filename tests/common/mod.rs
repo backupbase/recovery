@@ -80,7 +80,7 @@ impl TestVault {
             "kdf": {"alg": "argon2id", "v": 19, "m_kib": 8, "t": 1, "p": 1, "salt": b64(&ksalt)},
             "wrapped_key": {"alg": "aes-256-gcm", "nonce": b64(&nonce), "ct": b64(&ct)}
         });
-        if version == 2 {
+        if version >= 2 {
             v["layout"] = json!("archive");
         }
         fs::write(dir.join("vault.bbv"), serde_json::to_vec_pretty(&v).unwrap()).unwrap();
@@ -161,6 +161,51 @@ impl TestVault {
         self.v2_raw(id, entries, archive)
     }
 
+    /// `{"snapshot_id", "size", "sha256"}` of the complete copy `id` as it is in the folder.
+    pub fn base_of(&self, id: &str) -> Value {
+        let bytes = fs::read(self.index_dir().join(format!("{id}.bba"))).unwrap();
+        json!({"snapshot_id": id, "size": bytes.len(), "sha256": crypto::hex(&crypto::sha256(&bytes))})
+    }
+
+    /// A version that holds only what changed since the complete copy `base`: `same` items are
+    /// marked and have no tar entry (format version 3).
+    pub fn changes_version(&self, id: &str, base: &str, items: &[Item]) -> Value {
+        let mut tar = TarW::default();
+        let mut entries = vec![json!({"r":0,"p":"","k":"d","m":1758812400000i64,"mode":493})];
+        tar.dir("r0/");
+        for it in items {
+            entries.push(match it {
+                Item::Dir(p) => {
+                    tar.dir(&format!("r0/{p}/"));
+                    json!({"r":0,"p":p,"k":"d","m":1758812400000i64,"mode":493})
+                }
+                Item::File(p, d) => {
+                    tar.file(&format!("r0/{p}"), d);
+                    file_entry(p, d)
+                }
+                Item::Link(p, t) => {
+                    tar.link(&format!("r0/{p}"), t);
+                    json!({"r":0,"p":p,"k":"l","t":t,"m":1758812402000i64})
+                }
+                Item::Raw(v) => v.clone(),
+            });
+        }
+        let archive = encrypt(&self.k_data, 3, true, 16, salt(4), &zstd(&tar.finish()));
+        self.changes_raw(id, self.base_of(base), entries, archive)
+    }
+
+    pub fn changes_raw(&self, id: &str, base: Value, entries: Vec<Value>, archive: Vec<u8>) -> Value {
+        fs::write(self.index_dir().join(format!("{id}.bba")), &archive).unwrap();
+        let v = json!({"v":2,"vault_id":self.id,"snapshot_id":id,"created_at":"2026-12-28T23:00:00Z",
+            "layout":"changes","archive":{"file":format!("{id}.bba"),"size":archive.len(),"sha256":crypto::hex(&crypto::sha256(&archive))},
+            "base":base,
+            "device":{"id":"x","name":"Test Mac","os":"macos","app_version":"2.1.0"},
+            "roots":[{"id":0,"path":"/Users/alex/Documents","name":"Documents"}],
+            "entries":entries,"stats":{"files":0,"dirs":0,"links":0,"bytes":0}});
+        self.write_index(id, &v, true);
+        v
+    }
+
     pub fn v2_raw(&self, id: &str, entries: Vec<Value>, archive: Vec<u8>) -> Value {
         fs::write(self.index_dir().join(format!("{id}.bba")), &archive).unwrap();
         let v = json!({"v":1,"vault_id":self.id,"snapshot_id":id,"created_at":"2026-09-25T15:00:00Z",
@@ -188,6 +233,18 @@ pub fn file(p: &str, d: &[u8]) -> Item {
 }
 pub fn link(p: &str, t: &str) -> Item {
     Item::Link(p.into(), t.into())
+}
+
+/// The index entry of a file.
+pub fn file_entry(p: &str, d: &[u8]) -> Value {
+    json!({"r":0,"p":p,"k":"f","s":d.len(),"m":1758812401000i64,"mode":420,"h":crypto::hex(&crypto::sha256(d))})
+}
+
+/// A file of a changes version whose content is in the complete copy.
+pub fn same(p: &str, d: &[u8]) -> Item {
+    let mut v = file_entry(p, d);
+    v["u"] = json!(true);
+    Item::Raw(v)
 }
 
 /// A minimal ustar + pax writer (the archive rules of FORMAT.md).
@@ -272,7 +329,11 @@ impl TarW {
 }
 
 pub fn bin() -> &'static str {
-    env!("CARGO_BIN_EXE_backupbase-restore")
+    // (Not set for the unit tests in src/, which use the other helpers here.)
+    match option_env!("CARGO_BIN_EXE_backupbase-restore") {
+        Some(p) => p,
+        None => panic!("only for the tests in tests/"),
+    }
 }
 
 /// Runs the tool with the test passcode in BB_PASSCODE.

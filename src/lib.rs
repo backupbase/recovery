@@ -1,7 +1,15 @@
-//! backupbase-restore: an independent reader for Backup Base vaults (format versions 1 and 2),
+//! backupbase-restore: an independent reader for Backup Base vaults (format versions 1, 2 and 3),
 //! written from the published format specification (FORMAT.md). It shares no code with the
 //! Backup Base app.
 
+// Unit tests build backups with the same helpers as the tests in tests/.
+#[cfg(test)]
+extern crate self as bbrestore;
+#[cfg(test)]
+#[path = "../tests/common/mod.rs"]
+pub mod test_common;
+
+pub mod base;
 pub mod crypto;
 pub mod error;
 pub mod passcode;

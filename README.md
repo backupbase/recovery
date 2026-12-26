@@ -10,14 +10,14 @@ The Backup Base app is the normal way to restore: open it, choose Restore, pick 
 
 This tool is for everything else: a computer where the app is not installed or cannot be, Linux, a script, or a time when Backup Base, its website and the app stores no longer exist. It reads the same backup folders, now or in 20 years. It needs only two things:
 
-1. **The backup folder.** The app saves backups into a folder you chose, usually a "Backup Base" folder inside OneDrive, SharePoint or Google Drive. Copy or sync that folder to the computer you are using. If your cloud service keeps files "online-only", make sure they are downloaded.
+1. **The backup folder.** The app saves backups into a folder you chose, usually a "Backup Base" folder inside OneDrive, SharePoint or Google Drive. Copy or sync that folder to the computer you are using. If your cloud service keeps files "online-only", make sure they are downloaded. Copy the whole folder, not single files from it: a version that holds only what changed also needs the two files of the complete copy it was made from.
 2. **The passcode** you chose for that backup.
 
 It has no network code: it never connects to anything, and it never changes the backup folder.
 
 It is a separate implementation, written by the Backup Base developers from the published format specification ([FORMAT.md](FORMAT.md)) and sharing no source code with the app. Anyone can write another one from the same specification.
 
-Keep a copy with your backups. We do not delete recovery releases, but recovery should not depend on GitHub either: save the binary for your computer, `SHA256SUMS` with its two signature files, and `FORMAT.md` next to your backup folder (in your cloud storage), so everything needed to restore is in one place.
+Keep a copy with your backups. We do not delete recovery releases, but recovery should not depend on GitHub either: save the binary for your computer, `SHA256SUMS` with its two signature files, and `FORMAT.md` next to your backup folder (in your cloud storage), so everything needed to restore is in one place. Take the newest release: a backup that saves only what changed (Backup Base 2.1 and later) needs version 0.2 or later of this tool.
 
 ## Download and check it
 
@@ -29,7 +29,7 @@ Download the file for your computer, and `SHA256SUMS`, from the Releases page of
 | Windows 10 and 11 (64-bit) | `backupbase-restore-<version>-windows.exe` |
 | Linux (x86-64, static, any distribution) | `backupbase-restore-<version>-linux` |
 
-Each file is the program itself: there is nothing to unzip or install. The steps below use version 0.1.4 in your Downloads folder; use the version you downloaded.
+Each file is the program itself: there is nothing to unzip or install. The steps below use version 0.2.0 in your Downloads folder; use the version you downloaded.
 
 ### 1. Check the download
 
@@ -50,24 +50,24 @@ sha256sum -c SHA256SUMS --ignore-missing
 ```powershell
 # Windows PowerShell: prints True when the file matches
 cd $HOME\Downloads
-$f = "backupbase-restore-0.1.4-windows.exe"
+$f = "backupbase-restore-0.2.0-windows.exe"
 (Get-FileHash $f -Algorithm SHA256).Hash -eq (Select-String -SimpleMatch $f SHA256SUMS).Line.Split(" ")[0]
 ```
 
 ```bat
 :: Windows Command Prompt: compare the result with the line for this file in SHA256SUMS
 cd %USERPROFILE%\Downloads
-certutil -hashfile backupbase-restore-0.1.4-windows.exe SHA256
+certutil -hashfile backupbase-restore-0.2.0-windows.exe SHA256
 findstr windows SHA256SUMS
 ```
 
 Releases are built from this repository's source by GitHub Actions, and GitHub signs a build provenance attestation for every file. With the [GitHub CLI](https://cli.github.com) you can check that a file was built from this repository and not changed since:
 
 ```sh
-gh attestation verify backupbase-restore-0.1.4-macos --repo backupbase/recovery --signer-workflow backupbase/recovery/.github/workflows/release.yml --source-ref refs/tags/v0.1.4
+gh attestation verify backupbase-restore-0.2.0-macos --repo backupbase/recovery --signer-workflow backupbase/recovery/.github/workflows/release.yml --source-ref refs/tags/v0.2.0
 ```
 
-(Use the name of the file you downloaded.) The last two options check that the release workflow of this repository built the file, and that it was built from the tag of that version. Releases are published as immutable releases: once published, their files and tag cannot be changed or replaced, and `gh release verify-asset v0.1.4 backupbase-restore-0.1.4-macos --repo backupbase/recovery` confirms that a file belongs to that release.
+(Use the name of the file you downloaded.) The last two options check that the release workflow of this repository built the file, and that it was built from the tag of that version. Releases are published as immutable releases: once published, their files and tag cannot be changed or replaced, and `gh release verify-asset v0.2.0 backupbase-restore-0.2.0-macos --repo backupbase/recovery` confirms that a file belongs to that release.
 
 #### The signatures on SHA256SUMS
 
@@ -97,7 +97,7 @@ The files are not signed with an Apple or Microsoft certificate, so the system m
 
   ```sh
   cd ~/Downloads
-  mv backupbase-restore-0.1.4-macos backupbase-restore
+  mv backupbase-restore-0.2.0-macos backupbase-restore
   chmod +x backupbase-restore
   xattr -d com.apple.quarantine backupbase-restore
   ```
@@ -107,7 +107,7 @@ The files are not signed with an Apple or Microsoft certificate, so the system m
 
   ```powershell
   cd $HOME\Downloads
-  Rename-Item backupbase-restore-0.1.4-windows.exe backupbase-restore.exe
+  Rename-Item backupbase-restore-0.2.0-windows.exe backupbase-restore.exe
   Unblock-File .\backupbase-restore.exe
   ```
 
@@ -116,7 +116,7 @@ The files are not signed with an Apple or Microsoft certificate, so the system m
 
   ```sh
   cd ~/Downloads
-  mv backupbase-restore-0.1.4-linux backupbase-restore
+  mv backupbase-restore-0.2.0-linux backupbase-restore
   chmod +x backupbase-restore
   ```
 
@@ -134,10 +134,10 @@ Four commands:
 
 | Command | What it does |
 |---|---|
-| `list <folder>` | The backups in a folder, with their format, when and by which app version they were made, and their versions (date, number of files, size). |
+| `list <folder>` | The backups in a folder, with their format, when and by which app version they were made, and their versions (date, number of files, size). A version that holds only what changed is marked, with the complete copy it needs. |
 | `files <backup>` | The files, folders and links in one version. |
-| `restore <backup> --to <folder>` | Restores one version, or parts of it, into a folder. |
-| `verify <backup>` | Decrypts everything a version stores and checks every file, without writing anything. |
+| `restore <backup> --to <folder>` | Restores one version, or parts of it, into a folder. With `--partial`, also when part of the version is missing (see below). |
+| `verify <backup>` | Decrypts everything a version needs and checks every file, without writing anything. For a version that holds only what changed, that includes the complete copy it needs. |
 
 `<folder>` is the folder that holds your backups. `<backup>` is one backup inside it (the folder that holds `vault.bbv`), or a folder that holds only one backup. Versions are named by the time they were made, for example `20260925T150000Z-3fa9c2d1` (25 September 2026, 15:00 UTC). Without `--version`, commands use the latest version. Run `backupbase-restore help <command>` for every option.
 
@@ -185,8 +185,8 @@ Exit codes:
 | 1 | An error, for example a disk or permission problem. |
 | 2 | Wrong command line, or the target folder is not empty or is in or next to a backup (see below). |
 | 3 | Wrong passcode. |
-| 4 | No backup, version or path found, or the backup was made by a newer version of the format. |
-| 5 | Damage found: some files could not be restored or verified (they are listed), or a version could not be read (`restore` and `files` then use the newest one that can be read, with a warning; `list` shows it under "Ignored"). |
+| 4 | No backup, version or path found, an archive or complete copy that the version needs is not in the folder, or the backup was made by a newer version of the format. |
+| 5 | Damage found: some files could not be restored or verified (they are listed), an archive or complete copy a version needs is damaged or is not the one the version was made with, `--partial` was needed because part of the version was missing, damaged or not readable, or the index of a version could not be read (`restore` and `files` then use the newest one that can be read, with a warning; `list` shows it under "Ignored"). |
 | 6 | The restore finished, but some items were skipped (they are listed). |
 | 130 | Stopped with Ctrl+C. |
 
@@ -206,6 +206,8 @@ Symbolic links that are not created (because they point outside the target folde
 - **Restore into a folder outside your cloud folder** (OneDrive, SharePoint, Google Drive): restored files are not encrypted, and the tool cannot know which folders your sync app uploads.
 - Without `--version`, when the newest version cannot be read (damaged, or not fully synced yet), the newest version that can be read is used, with a warning, and the exit code is 5, so a script can tell it did not get the newest files.
 - When the newest version's list has arrived but its archive has not (the folder may still be syncing), nothing is restored and the exit code is 4. The message names the newest older version that can be restored now and the `--version` value to use.
+- **A version that holds only what changed** needs one more thing: the complete copy it was made from, which is another version in the same backup folder. The tool finds it and reads both; you restore in the same way. Before it writes anything it checks that what the chosen files need is there, that the archives have the recorded size, that the indexes can be read, and that the complete copy is the one the version was made from. When the complete copy is missing, nothing is restored and the exit code is 4 (the folder may still be syncing). When another of these checks fails, nothing is restored and the exit code is 5 (1 when the disk or a permission keeps the tool from reading a file). The message says what is wrong, and names an older version that can be restored now when there is one. Damage inside an archive is found only while it is read: the files before it are restored, the rest is listed, and the exit code is 5.
+- With `--partial`, `restore` then restores the files that are in the folder and reports the ones that are not. The exit code is 5. Damage inside one of the two archives never stops the other one from being read.
 - While a file is written it is a temporary file named `.bbrestore-<numbers>.tmp` in the same folder (on macOS and Linux readable only by you). Ctrl+C stops the restore: the temporary file is removed, files already restored are complete, and the exit code is 130. A second Ctrl+C stops at once (for example while an online-only file is still downloading) and leaves the temporary file behind. If the tool ends any other way halfway (a crash, a power cut), such a file can be left behind; it is unencrypted, so delete it.
 
 Not kept by the format, so never restored: extended attributes (including Finder tags), the macOS hidden flag and other file flags, access control lists, and hard links (each name comes back as its own file).
@@ -231,7 +233,7 @@ Dependencies (versions pinned in `Cargo.toml` and `Cargo.lock`): `aes-gcm`, `arg
 
 ## Try it
 
-`fixtures/macos/` holds two small sample backups made by the Backup Base app on macOS, one in each format version, with a manifest of every file in every version. Test data only; the passcode is `Recovery-Fixture-2026!-Granite-Walrus`.
+`fixtures/macos/` holds three small sample backups made by the Backup Base app on macOS, one in each format version (1, 2 and 3), with a manifest of every file in every version. The one in format version 3, `Fixture changes`, is a backup whose versions hold only what changed: two complete copies and three versions that each need one of them. Test data only; the passcode is `Recovery-Fixture-2026!-Granite-Walrus`.
 
 ```sh
 cargo build --release --locked

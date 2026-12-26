@@ -15,8 +15,9 @@ use filetime::FileTime;
 use sha2::{Digest, Sha256};
 use unicode_normalization::UnicodeNormalization;
 
+use crate::base::{self, Fault};
 use crate::crypto;
-use crate::error::{display, reason, usage, Error, Kind, Result};
+use crate::error::{display, is_damage, reason, usage, Error, Kind, Result};
 use crate::pathsafe::{self, WINDOWS};
 use crate::store::{self, ArchiveCursor};
 use crate::text;
@@ -33,6 +34,8 @@ pub struct Options {
     pub to: PathBuf,
     pub prefixes: Vec<String>,
     pub keep_both: bool,
+    /// Restore what is in the folder when part of the version is missing.
+    pub partial: bool,
     pub progress: bool,
 }
 
@@ -62,8 +65,16 @@ pub struct Report {
     pub skipped_below: u64,
     /// Files not restored because their stored copy is damaged or missing.
     pub damaged: Vec<String>,
-    /// Damage that ended the pass over an archive.
-    pub damage: Option<String>,
+    /// Damage that ended the pass over an archive (one line for each of up to two archives).
+    pub damage: Vec<String>,
+    /// Read errors (disk, permissions) that ended the pass over an archive: not damage.
+    pub read_errors: Vec<String>,
+    /// Files not restored because of them.
+    pub unread: Vec<String>,
+    /// Restored with --partial although an archive or index was missing or damaged.
+    pub partial: bool,
+    /// Files of an archive that could not be used at all (--partial): why, and which.
+    pub lost: Vec<(String, Vec<String>)>,
     /// Warnings about the backup itself (for example an archive of another size than its index says).
     pub warnings: Vec<String>,
     /// Files this restore was to write.
@@ -74,8 +85,10 @@ pub struct Report {
 
 impl Report {
     pub fn exit_code(&self) -> i32 {
-        if self.damage.is_some() || !self.damaged.is_empty() {
+        if self.partial || !self.damage.is_empty() || !self.damaged.is_empty() {
             crate::error::EXIT_DAMAGED
+        } else if !self.read_errors.is_empty() {
+            crate::error::EXIT_ERROR
         } else if !self.problems.is_empty() || self.skipped_below > 0 {
             crate::error::EXIT_INCOMPLETE
         } else {
@@ -116,14 +129,15 @@ pub fn path_matches(display: &str, prefix: &str) -> bool {
     d == prefix || (d.len() > prefix.len() && d.starts_with(prefix) && d.as_bytes()[prefix.len()] == b'/')
 }
 
-/// Indexes of the entries a restore or listing covers; every prefix must match something.
+/// Indexes of the entries a restore or listing covers (equal marked entries count as one);
+/// every prefix must match something.
 /// A prefix that matches nothing is tried with the root names the index records, which
 /// version 0.1.2 and earlier showed (an index written before Backup Base 1.1.4 may record
 /// `ssh` for the folder `.ssh`).
 pub fn select(idx: &Index, names: &HashMap<u32, String>, prefixes: &[String]) -> Result<Vec<usize>> {
     let prefixes: Vec<String> = prefixes.iter().map(|p| normalize_prefix(p)).collect();
     if prefixes.is_empty() {
-        return Ok((0..idx.entries.len()).collect());
+        return Ok(base::merge_equal(idx, (0..idx.entries.len()).collect()));
     }
     let recorded: HashMap<u32, String> = idx.roots.iter().map(|r| (r.id, r.name.trim().to_string())).collect();
     let mut picked = vec![false; idx.entries.len()];
@@ -142,7 +156,7 @@ pub fn select(idx: &Index, names: &HashMap<u32, String>, prefixes: &[String]) ->
             return Err(Error::new(Kind::NotFound, format!("Nothing in this version matches --path \"{p}\". Run \"backupbase-restore files\" to see the paths.")));
         }
     }
-    Ok((0..idx.entries.len()).filter(|&i| picked[i]).collect())
+    Ok(base::merge_equal(idx, (0..idx.entries.len()).filter(|&i| picked[i]).collect()))
 }
 
 /// Progress on stderr, only when it is a terminal.
@@ -388,27 +402,98 @@ fn create_dirs(p: &Path, made: &mut Vec<PathBuf>) -> io::Result<()> {
     Ok(())
 }
 
-/// Adds to "the archive is not in the backup folder" which older version can be restored now.
-fn name_older(mut e: Error, h: &VaultHeader, keys: &Keys, id: &str) -> Error {
-    if e.kind == Kind::NotFound {
-        e.message.push_str(&match h.older_restorable(keys, id) {
-            Some(old) => format!("\nAn older version, from {}, can be restored now: add --version {old}", text::id_date(&old)),
-            None => "\nNo older version in the folder can be restored now.".to_string(),
-        });
-    }
+/// Adds which older version can be restored now, one that needs none of the `unusable` archives.
+fn name_older(mut e: Error, h: &VaultHeader, keys: &Keys, id: &str, unusable: &[String]) -> Error {
+    e.message.push_str(&match h.older_restorable(keys, id, unusable) {
+        Some(old) => format!("\nAn older version, from {}, can be restored now: add --version {old}", text::id_date(&old)),
+        None => "\nNo older version in the folder can be restored now.".to_string(),
+    });
     e
+}
+
+/// An error while an archive is read: damage, or the disk.
+fn pass_error(e: io::Error) -> Error {
+    let kind = if is_damage(&e) { Kind::Corrupt } else { Kind::Io };
+    Error::new(kind, reason(&e))
+}
+
+/// The archives a restore reads, opened before anything is written.
+#[derive(Default)]
+struct Sources {
+    own: Option<ArchiveCursor>,
+    /// The archive of the complete copy, with its index (none: read by name).
+    copy: Option<(ArchiveCursor, Option<Index>)>,
+    /// `--partial`: why the version's own archive, or the complete copy, cannot be used.
+    own_lost: Option<String>,
+    copy_lost: Option<String>,
+    /// `--partial`: something was missing or damaged.
+    partial: bool,
+}
+
+/// Opens what the selected entries need. Anything missing or damaged is an error, unless
+/// `partial` is set and at least one of the archives can be read.
+fn open_sources(h: &VaultHeader, keys: &Keys, idx: &Index, selected: &[usize], partial: bool) -> Result<Sources> {
+    let mut s = Sources::default();
+    let need_own = selected.iter().any(|&i| idx.entries[i].stored() && !idx.entries[i].in_base());
+    let Some(want) = &idx.base else {
+        if h.has_archives() && need_own {
+            s.own = Some(base::open_own(h, keys, idx).map_err(|e| if e.kind == Kind::NotFound { name_older(e, h, keys, &idx.id, &[]) } else { e })?);
+        }
+        return Ok(s);
+    };
+    let id = &want.snapshot_id;
+    let marked: Vec<usize> = selected.iter().copied().filter(|&i| idx.entries[i].in_base()).collect();
+    // The own archive first: a bad one is found before a large complete copy is read.
+    let own = need_own.then(|| base::open_own(h, keys, idx));
+    let copy = (!marked.is_empty()).then(|| base::open(h, keys, idx, &marked));
+    let mut first = None;
+    let mut unusable = Vec::new();
+    let because = |unread: bool| if unread { "could not be read" } else { "is missing or damaged" };
+    match own {
+        Some(Err(e)) => {
+            unusable.push(idx.id.clone());
+            s.own = ArchiveCursor::open(h, keys, idx).ok();
+            s.own_lost = s.own.is_none().then(|| format!("the archive for this version {}", because(e.kind == Kind::Io)));
+            first = Some(e);
+        }
+        Some(Ok(c)) => s.own = Some(c),
+        None => {}
+    }
+    match copy {
+        Some(Err(fault)) => {
+            unusable.push(id.clone());
+            match base::open_partly(h, keys, idx, &marked) {
+                Ok(c) => s.copy = Some(c),
+                Err(f) => s.copy_lost = Some(format!("the complete copy {id} {}", because(matches!(f, Fault::Unread(_))))),
+            }
+            first = first.or_else(|| Some(fault.error(id)));
+        }
+        Some(Ok((c, base))) => s.copy = Some((c, Some(base))),
+        None => {}
+    }
+    let Some(e) = first else { return Ok(s) };
+    let some = s.own.is_some() || s.copy.is_some();
+    if partial && some {
+        s.partial = true;
+        return Ok(s);
+    }
+    let mut e = name_older(e, h, keys, &idx.id, &unusable);
+    if some {
+        e.message.push_str("\nAdd --partial to restore the files that are here.");
+    }
+    Err(e)
 }
 
 pub fn restore(h: &VaultHeader, keys: &Keys, idx: &Index, opts: &Options) -> Result<Report> {
     let names = pathsafe::root_dirs(&idx.roots, WINDOWS);
     let selected = select(idx, &names, &opts.prefixes)?;
     // A missing archive fails before anything is written.
-    let mut cursor = if h.version == 2 && selected.iter().any(|&i| idx.entries[i].stored()) { Some(ArchiveCursor::open(h, keys, idx).map_err(|e| name_older(e, h, keys, &idx.id))?) } else { None };
-    let base = prepare_target(&opts.to, opts.keep_both, &h.dir)?;
+    let mut src = open_sources(h, keys, idx, &selected, opts.partial)?;
+    let to = prepare_target(&opts.to, opts.keep_both, &h.dir)?;
     let vault_dir = fs::canonicalize(&h.dir).ok();
     let holder = vault_dir.as_deref().and_then(Path::parent).map(Path::to_path_buf);
-    let mut r = Restorer { idx, keep_both: opts.keep_both, base: base.clone(), names, vault_dir, holder, ok_dirs: HashSet::new(), created: HashSet::new(), made_links: HashSet::new(), blocked: HashSet::new(), counter: 0, rep: Report { target: base.clone(), ..Default::default() } };
-    r.ok_dirs.insert(base);
+    let mut r = Restorer { idx, keep_both: opts.keep_both, base: to.clone(), names, vault_dir, holder, ok_dirs: HashSet::new(), created: HashSet::new(), made_links: HashSet::new(), blocked: HashSet::new(), counter: 0, rep: Report { target: to.clone(), partial: src.partial, ..Default::default() } };
+    r.ok_dirs.insert(to);
 
     // Folders first (index order puts a folder before what is in it), then plan the files.
     let mut jobs: Vec<FileJob> = Vec::new();
@@ -450,7 +535,7 @@ pub fn restore(h: &VaultHeader, keys: &Keys, idx: &Index, opts: &Options) -> Res
 
     let files_total = jobs.len() as u64;
     r.rep.files_total = files_total;
-    let bytes_total = jobs.iter().map(|j| idx.entries[j.i].size()).sum();
+    let bytes_total = text::total(jobs.iter().map(|j| idx.entries[j.i].size()));
     let prog = Progress::new(opts.progress, "Restoring", files_total, bytes_total);
     if h.version == 1 {
         for j in &jobs {
@@ -469,11 +554,23 @@ pub fn restore(h: &VaultHeader, keys: &Keys, idx: &Index, opts: &Options) -> Res
                 _ => {}
             }
         }
-    } else if let Some(c) = cursor.as_mut() {
-        if !c.size_matches() {
-            r.rep.warnings.push(format!("The archive {} is {} but its index says otherwise; every restored file is still checked against its SHA-256.", display(&c.path), text::bytes(c.file_size)));
+    } else {
+        let (marked, own): (Vec<FileJob>, Vec<FileJob>) = jobs.into_iter().partition(|j| idx.entries[j.i].in_base());
+        let paths = |jobs: &[FileJob]| jobs.iter().map(|j| j.disp.clone()).collect::<Vec<_>>();
+        if let Some(c) = src.own.as_mut() {
+            r.archive_pass(c, None, Some(idx), &own, &prog);
+        } else if let Some(why) = src.own_lost.take().filter(|_| !own.is_empty()) {
+            r.rep.lost.push((why, paths(&own)));
         }
-        r.archive_pass(c, &jobs, &prog);
+        // (After Ctrl+C this pass ends before it reads anything.)
+        if let (Some((c, list)), Some(b)) = (src.copy.as_mut(), &idx.base) {
+            if list.is_none() {
+                r.rep.warnings.push(format!("The index of the complete copy {} cannot be used, so its archive was read by name; every restored file was checked against its SHA-256.", b.snapshot_id));
+            }
+            r.archive_pass(c, Some(&b.snapshot_id), list.as_ref(), &marked, &prog);
+        } else if let Some(why) = src.copy_lost.take().filter(|_| !marked.is_empty()) {
+            r.rep.lost.push((why, paths(&marked)));
+        }
     }
     prog.done();
     if r.rep.stopped {
@@ -767,7 +864,7 @@ impl Restorer<'_> {
             self.rep.problems.push(format!("{}: restored, but its time or permissions could not be set ({}).", j.disp, reason(&err)));
         }
         self.rep.files += 1;
-        self.rep.bytes += e.size();
+        self.rep.bytes = self.rep.bytes.saturating_add(e.size());
         if e.incomplete() {
             self.rep.incomplete.push(j.disp.clone());
         }
@@ -775,49 +872,104 @@ impl Restorer<'_> {
         Written::Ok
     }
 
-    /// One pass over a v2 archive in index order; stops after the last selected file.
-    fn archive_pass(&mut self, c: &mut ArchiveCursor, jobs: &[FileJob], prog: &Progress) {
-        let Some(last) = jobs.iter().map(|j| j.i).max() else { return };
-        let by_index: HashMap<usize, &FileJob> = jobs.iter().map(|j| (j.i, j)).collect();
+    /// One pass over an archive, up to the last wanted file. `list` is the index the archive
+    /// must match entry by entry; without one (`--partial`) its entries are taken by name.
+    /// `copy` is the id of the complete copy when it is that one's archive. Each file is written
+    /// as this version's index says, and every wanted file that did not arrive is reported.
+    fn archive_pass(&mut self, c: &mut ArchiveCursor, copy: Option<&str>, list: Option<&Index>, jobs: &[FileJob], prog: &Progress) {
+        if !c.size_matches() {
+            self.rep.warnings.push(format!("The archive {} is {} but its index says otherwise; every restored file is still checked against its SHA-256.", display(&c.path), text::bytes(c.file_size)));
+        }
         let idx = self.idx;
-        for (i, e) in idx.entries.iter().enumerate() {
-            if i > last {
-                break;
-            }
+        let mut wanted: HashMap<String, Vec<usize>> = HashMap::new();
+        for (n, j) in jobs.iter().enumerate() {
+            wanted.entry(store::tar_name(&idx.entries[j.i])).or_default().push(n);
+        }
+        let mut waiting = vec![true; jobs.len()];
+        let mut left = jobs.len();
+        let mut expected = list.map(|l| l.entries.iter().filter(|e| store::in_archive(e)));
+        let mut seen = None;
+        let mut failed: Option<(String, Error)> = None;
+        while left > 0 {
             if stopping() {
                 self.rep.stopped = true;
                 return;
             }
-            if !store::in_archive(e) {
-                continue;
+            // The next entry of the archive: its name, whether it is a file, its size, and what
+            // the archive's own index says about it.
+            let known = match expected.as_mut().map(Iterator::next) {
+                None => None,
+                Some(Some(e)) => Some(e),
+                Some(None) => break,
+            };
+            let next = match known {
+                Some(e) => c.expect(e).map(|_| Some((store::tar_name(e), e.is_file(), e.size()))),
+                None => c.next_any().map(|t| t.map(|t| (t.name, t.kind == b'0', t.size))),
+            };
+            let res = match next {
+                Ok(None) => break,
+                Ok(Some((name, is_file, size))) => {
+                    // A file is used only when it is the content the version recorded.
+                    let job = wanted.get(&name).filter(|_| is_file).and_then(|v| {
+                        v.iter().copied().find(|&n| {
+                            let e = &idx.entries[jobs[n].i];
+                            waiting[n] && e.size() == size && (copy.is_none() || known.is_none_or(|k| base::same_content(k, e)))
+                        })
+                    });
+                    seen = Some(name);
+                    match job {
+                        Some(n) => {
+                            let j = &jobs[n];
+                            match self.write_file(j, &idx.entries[j.i], prog, &mut |w: &mut dyn Write, on: &dyn Fn(u64)| c.copy_file(w, on).map_err(pass_error)) {
+                                Written::ReadFailed(err) => Err(err),
+                                Written::Stopped => {
+                                    self.rep.stopped = true;
+                                    return;
+                                }
+                                _ => {
+                                    waiting[n] = false;
+                                    left -= 1;
+                                    Ok(())
+                                }
+                            }
+                        }
+                        None if is_file => c.copy_file(&mut StopSink, |_| {}).map(|_| ()).map_err(pass_error),
+                        None => Ok(()),
+                    }
+                }
+                Err(err) => Err(pass_error(err)),
+            };
+            if let Err(err) = res {
+                if stopping() {
+                    self.rep.stopped = true;
+                    return;
+                }
+                let place = match (known, seen.take()) {
+                    (Some(e), _) => format!("at \"{}\"", display_path(&self.names, e)),
+                    (None, Some(name)) => format!("at or after \"{name}\""),
+                    (None, None) => "at its start".into(),
+                };
+                failed = Some((place, err));
+                break;
             }
-            let res: std::result::Result<(), (Option<String>, String)> = (|| {
-                c.expect(e).map_err(|err| (None, err.to_string()))?;
-                if !e.is_file() {
-                    return Ok(());
-                }
-                match by_index.get(&i) {
-                    Some(j) => match self.write_file(j, e, prog, &mut |w: &mut dyn Write, on: &dyn Fn(u64)| {
-                        c.copy_file(w, on).map_err(|err| Error::new(Kind::Corrupt, err.to_string()))
-                    }) {
-                        Written::ReadFailed(err) => Err((Some(j.disp.clone()), err.message)),
-                        Written::Stopped => Err((None, String::new())),
-                        _ => Ok(()),
-                    },
-                    None => c.copy_file(&mut StopSink, |_| {}).map(|_| ()).map_err(|err| (None, err.to_string())),
-                }
-            })();
-            if res.is_err() && stopping() {
-                self.rep.stopped = true;
-                return;
+        }
+        let missed = || jobs.iter().zip(&waiting).filter(|(_, w)| **w).map(|(j, _)| &j.disp);
+        let archive = match copy {
+            Some(id) => format!("The archive {} of the complete copy {id}", display(&c.path)),
+            None => format!("The archive {}", display(&c.path)),
+        };
+        match failed {
+            Some((place, err)) if err.kind == Kind::Corrupt => {
+                self.rep.damage.push(format!("{archive} is damaged {place}: {}. Files before that point were restored.", err.message));
+                self.rep.damaged.extend(missed().map(|d| format!("{d}: not restored (the archive is damaged at or before it)")));
             }
-            if let Err((_, why)) = res {
-                let disp = display_path(&self.names, e);
-                self.rep.damage = Some(format!("The archive {} is damaged at \"{disp}\": {why}. Files before that point were restored.", display(&c.path)));
-                for j in jobs.iter().filter(|j| j.i >= i) {
-                    self.rep.damaged.push(format!("{}: not restored (the archive is damaged at or before it)", j.disp));
-                }
-                return;
+            Some((place, err)) => {
+                self.rep.read_errors.push(format!("{archive} could not be read {place}: {}. Files before that point were restored.", err.message));
+                self.rep.unread.extend(missed().map(|d| format!("{d}: not restored (the archive could not be read that far)")));
+            }
+            None => {
+                let place = copy.map(|id| format!("the complete copy {id}")).unwrap_or_else(|| "the archive for this version".into());
+                self.rep.damaged.extend(missed().map(|d| format!("{d}: not restored (it is not in {place})")));
             }
         }
     }
@@ -915,4 +1067,49 @@ fn apply_file_meta(path: &Path, e: &Entry) -> io::Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bbrestore::test_common::{file, same, TestVault, PASS};
+
+    /// A disk that fails part way through an archive: the pass ends, the other archive is still
+    /// restored, and nothing is called damaged (exit code 1).
+    #[test]
+    fn a_read_error_part_way_is_not_damage() {
+        const ID1: &str = "20260925T150000Z-00000001";
+        const ID2: &str = "20260926T150000Z-00000002";
+        // Data that does not compress, so the archives span many segments.
+        let mut x = 88172645463325252u64;
+        let big: Vec<u8> = (0..3_000_000)
+            .map(|_| {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                x as u8
+            })
+            .collect();
+        let tmp = tempfile::tempdir().unwrap();
+        let v = TestVault::create(&tmp.path().join("dest").join("Documents"), 3);
+        v.v2_version(ID1, &[file("a.bin", b"a"), file("b.bin", &big), file("c.bin", b"c")]);
+        v.changes_version(ID2, ID1, &[same("a.bin", b"a"), same("b.bin", &big), same("c.bin", b"c"), file("d.bin", b"d"), file("e.bin", &big), file("f.bin", b"f")]);
+        let h = VaultHeader::read(&v.dir).unwrap();
+        let keys = h.unlock(PASS).unwrap();
+        for (id, bad) in [(ID2, ID1), (ID2, ID2), (ID1, ID1)] {
+            store::READ_FAULT.with(|f| *f.borrow_mut() = Some((format!("{bad}.bba"), 1_500_000)));
+            let idx = h.read_index(&keys, id, true).unwrap();
+            let to = tmp.path().join(format!("out-{id}-{bad}"));
+            let opts = Options { to: to.clone(), prefixes: vec![], keep_both: false, partial: false, progress: false };
+            let rep = restore(&h, &keys, &idx, &opts).unwrap();
+            let ver = crate::verify::verify(&h, &keys, &idx, false, &mut Default::default());
+            store::READ_FAULT.with(|f| *f.borrow_mut() = None);
+            assert!(rep.damage.is_empty() && rep.damaged.is_empty(), "{rep:?}");
+            assert!(rep.read_errors.len() == 1 && rep.read_errors[0].contains("could not be read at \"Documents/"), "{:?}", rep.read_errors);
+            assert_eq!(rep.unread.len(), 2, "{:?}", rep.unread);
+            assert_eq!(rep.exit_code(), crate::error::EXIT_ERROR);
+            assert_eq!(rep.files, if id == ID1 { 1 } else { 4 });
+            assert!(ver.problems.len() == 1 && ver.problems[0].contains("could not be read at") && !ver.problems[0].contains("damaged"), "{:?}", ver.problems);
+        }
+    }
 }

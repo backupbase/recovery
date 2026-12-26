@@ -265,7 +265,10 @@ fn headers_that_are_wrong_or_newer() {
         assert_eq!(o.status.code(), Some(code), "{text}: {}", stderr(&o));
         assert!(stderr(&o).contains(text), "{text}: {}", stderr(&o));
     };
-    check(&|v| v["version"] = json!(3), 4, "newer version of Backup Base");
+    check(&|v| v["version"] = json!(4), 4, "newer version of Backup Base");
+    check(&|v| { v["version"] = json!(4); v["layout"] = json!("archive") }, 4, "newer version of Backup Base");
+    check(&|v| v["version"] = json!(3), 5, "a version 3 header without a layout");
+    check(&|v| { v["version"] = json!(3); v["layout"] = json!("changes") }, 4, "newer version");
     check(&|v| v["version"] = json!(2), 5, "a version 2 header without a layout");
     check(&|v| v["layout"] = json!("files2"), 5, "unknown layout");
     check(&|v| { v["version"] = json!(2); v["layout"] = json!("blocks") }, 4, "newer version");
@@ -440,7 +443,7 @@ fn missing_archive_names_the_older_version_to_use() {
 /// never guessed at, even when nothing else in it parses.
 #[test]
 fn a_newer_index_is_refused_and_names_the_app() {
-    for version in [1u8, 2] {
+    for version in [1u8, 2, 3] {
         let c = case(version);
         let items = [file("a.txt", b"a")];
         if version == 1 {
@@ -449,7 +452,7 @@ fn a_newer_index_is_refused_and_names_the_app() {
             c.vault.v2_version(ID1, &items);
         }
         let device = json!({"name":"Mac","os":"macos","app_version":"3.4.0"});
-        let base = json!({"v":2,"vault_id":c.vault.id,"snapshot_id":ID2,"device":device,"roots":[{"id":0,"path":"/x","name":"x"}],"entries":[]});
+        let base = json!({"v":3,"vault_id":c.vault.id,"snapshot_id":ID2,"device":device,"roots":[{"id":0,"path":"/x","name":"x"}],"entries":[]});
         let mut unknown_kind = base.clone();
         unknown_kind["entries"] = json!([{"r":0,"p":"a","k":"z"}]);
         let mut other_shape = base.clone();
@@ -494,6 +497,19 @@ fn an_index_of_another_backup_is_refused() {
 }
 
 /// Names below a root follow the app's rule (pathsafe.rs has the table for both systems).
+/// In a backup that only has complete copies too, an index under the name of another version is
+/// damage (from 0.2.0).
+#[test]
+fn an_index_of_another_version_is_refused() {
+    let c = case(2);
+    c.vault.v2_version(ID1, &[file("a.txt", b"a")]);
+    fs::copy(c.bbs(ID1), c.bbs(ID2)).unwrap();
+    fs::copy(c.bba(ID1), c.bba(ID2)).unwrap();
+    c.refused(&["--version", ID2], 5, &["it is the index of another version"]);
+    let (code, out, _) = c.restore(&["--version", ID1]);
+    assert_eq!(code, 0, "{out}");
+}
+
 #[test]
 fn names_like_a_drive_letter_or_with_a_leading_backslash() {
     let c = case(1);
@@ -686,4 +702,529 @@ fn verify_reports_a_newest_version_that_cannot_be_read() {
     let out = stdout(&o);
     assert_eq!(o.status.code(), Some(5), "{out}");
     assert!(out.contains(&format!("Version {ID2}")) && out.contains("its index cannot be read") && out.contains("OK: 1 file"), "{out}");
+}
+
+// ----- versions with only what changed (format version 3) ------------------------------
+
+const ID0: &str = "20260920T150000Z-00000000";
+const ID3: &str = "20260927T150000Z-00000003";
+const ONLY: &str = "This version holds only what changed. It also needs the complete copy";
+const OTHER: &str = "The copy with that name in the folder is not the one it was made from.";
+const PARTIAL: &str = "Add --partial to restore the files that are here.";
+
+/// ID0: an older complete copy. ID1: the complete copy. ID2: only what changed since ID1, with
+/// `a.txt` edited, `new.txt` added, `gone.txt` deleted.
+fn changes() -> Case {
+    let c = case(3);
+    c.vault.v2_version(ID0, &[file("a.txt", b"oldest")]);
+    c.vault.v2_version(ID1, &[file("a.txt", b"old"), file("b-big.bin", &noise(300_000, 1)), file("gone.txt", b"gone"), dir("sub"), file("sub/same.txt", b"same"), file("z.txt", b"last")]);
+    c.vault.changes_version(ID2, ID1, &[file("a.txt", b"edited"), same("b-big.bin", &noise(300_000, 1)), file("new.txt", b"new"), dir("sub"), same("sub/same.txt", b"same"), same("z.txt", b"last")]);
+    c
+}
+
+impl Case {
+    fn bba(&self, id: &str) -> PathBuf {
+        self.vault.index_dir().join(format!("{id}.bba"))
+    }
+    fn bbs(&self, id: &str) -> PathBuf {
+        self.vault.index_dir().join(format!("{id}.bbs"))
+    }
+    /// Restores (into a new folder each time); returns the exit code, all output, the target.
+    fn restore(&self, more: &[&str]) -> (i32, String, PathBuf) {
+        let to = (0..).map(|n| self.root.join(format!("out{n}"))).find(|p| !p.exists()).unwrap();
+        let mut args = vec!["restore", s(&self.vault.dir), "--to", s(&to)];
+        args.extend(more);
+        let o = run(&args);
+        (o.status.code().unwrap(), format!("{}{}", stdout(&o), stderr(&o)), to)
+    }
+    /// Refused with nothing written.
+    fn refused(&self, more: &[&str], code: i32, texts: &[&str]) -> String {
+        let (got, out, to) = self.restore(more);
+        assert_eq!(got, code, "{out}");
+        for t in texts {
+            assert!(out.contains(t), "no \"{t}\" in: {out}");
+        }
+        assert!(!to.exists(), "something was written: {out}");
+        out
+    }
+    fn verify(&self, code: i32, text: &str) {
+        let o = run(&["verify", s(&self.vault.dir), "--version", ID2]);
+        let out = format!("{}{}", stdout(&o), stderr(&o));
+        assert_eq!(o.status.code(), Some(code), "{out}");
+        assert!(out.contains(text), "no \"{text}\" in: {out}");
+    }
+}
+
+const WHOLE: [&str; 7] = ["Documents", "Documents/a.txt", "Documents/b-big.bin", "Documents/new.txt", "Documents/sub", "Documents/sub/same.txt", "Documents/z.txt"];
+const OWN: [&str; 4] = ["Documents", "Documents/a.txt", "Documents/new.txt", "Documents/sub"];
+
+fn flip(p: &Path, at: usize) {
+    let mut b = fs::read(p).unwrap();
+    b[at] ^= 0x55;
+    fs::write(p, b).unwrap();
+}
+
+fn whole(to: &Path) {
+    assert_eq!(tree(to), WHOLE);
+    let d = to.join("Documents");
+    assert_eq!(fs::read(d.join("a.txt")).unwrap(), b"edited");
+    assert_eq!(fs::read(d.join("b-big.bin")).unwrap(), noise(300_000, 1));
+    assert_eq!(fs::read(d.join("z.txt")).unwrap(), b"last");
+}
+
+#[test]
+fn a_missing_complete_copy() {
+    for index in [false, true] {
+        let c = changes();
+        let gone = if index { c.bbs(ID1) } else { c.bba(ID1) };
+        fs::remove_file(&gone).unwrap();
+        let text = format!("{ONLY} {ID1} ({}), which is not in the backup folder. If the folder is still syncing, wait for it to finish, then try again.", bbrestore::error::display(&gone));
+        let out = c.refused(&[], 4, &[&text, &format!("can be restored now: add --version {ID0}"), PARTIAL]);
+        assert!(out.trim_end().ends_with(PARTIAL), "{out}");
+        c.verify(5, &text);
+        let l = run(&["list", s(&c.vault.dir)]);
+        assert!(stdout(&l).contains(&format!("(only what changed since {ID1})  (its complete copy is missing)")), "{}", stdout(&l));
+        // --partial: without the archive only the own files; without the index everything, read
+        // by name.
+        let (code, out, to) = c.restore(&["--partial"]);
+        assert_eq!(code, 5, "{out}");
+        if index {
+            whole(&to);
+            assert!(out.contains(&format!("The index of the complete copy {ID1} cannot be used, so its archive was read by name")), "{out}");
+        } else {
+            assert_eq!(tree(&to), OWN);
+            assert!(out.contains(&format!("3 files could not be restored: the complete copy {ID1} is missing or damaged\n  Documents/b-big.bin\n  Documents/sub/same.txt\n  Documents/z.txt")), "{out}");
+        }
+        // Nothing selected is here: no hint, and --partial writes nothing either.
+        if !index {
+            for more in [&["--path", "Documents/z.txt"][..], &["--path", "Documents/z.txt", "--partial"]] {
+                assert!(!c.refused(more, 4, &[&text]).contains(PARTIAL));
+            }
+        }
+    }
+}
+
+#[test]
+fn a_complete_copy_of_another_size_or_with_a_damaged_index() {
+    let c = changes();
+    let full = fs::read(c.bba(ID1)).unwrap();
+    fs::write(c.bba(ID1), &full[..full.len() - 100]).unwrap();
+    let text = format!("{ONLY} {ID1} ({}), which is damaged or not complete.", bbrestore::error::display(&c.bba(ID1)));
+    c.refused(&[], 5, &[&text, &format!("add --version {ID0}"), PARTIAL]);
+    c.verify(5, &format!("The complete copy {ID1}: The archive"));
+    // As far as it goes: the last file sits after the cut.
+    let (code, out, to) = c.restore(&["--partial"]);
+    assert_eq!(code, 5, "{out}");
+    assert!(tree(&to).starts_with(&OWN[..2].iter().map(|s| s.to_string()).collect::<Vec<_>>()), "{out}");
+    assert!(out.contains("Documents/z.txt: not restored (the archive is damaged at or before it)"), "{out}");
+    fs::write(c.bba(ID1), &full).unwrap();
+
+    let n = fs::read(c.bbs(ID1)).unwrap().len();
+    flip(&c.bbs(ID1), n - 5);
+    let text = format!("{ONLY} {ID1} ({}), which is damaged or not complete.", bbrestore::error::display(&c.bbs(ID1)));
+    c.refused(&[], 5, &[&text, PARTIAL]);
+    c.verify(5, &text);
+    let (code, out, to) = c.restore(&["--partial"]);
+    assert_eq!(code, 5, "{out}");
+    whole(&to);
+}
+
+/// Another copy under the recorded name: another SHA-256 in the record, another complete copy's
+/// files, a version with only what changed, other roots, another content for a marked file.
+#[test]
+fn a_complete_copy_that_is_not_the_recorded_one() {
+    let not = |c: &Case, what: &str| {
+        c.refused(&[], 5, &[&format!("This version holds only what changed since the complete copy {ID1}. {OTHER}"), PARTIAL]);
+        c.verify(5, OTHER);
+        println!("{what}: refused");
+    };
+    let edit = |c: &Case, id: &str, f: &dyn Fn(&mut serde_json::Value)| {
+        // (Both versions are made again by changes(), so their JSON is the same each time.)
+        let mut v = if id == ID1 {
+            c.vault.v2_version(ID1, &[file("a.txt", b"old"), file("b-big.bin", &noise(300_000, 1)), file("gone.txt", b"gone"), dir("sub"), file("sub/same.txt", b"same"), file("z.txt", b"last")])
+        } else {
+            c.vault.changes_version(ID2, ID1, &[file("a.txt", b"edited"), same("b-big.bin", &noise(300_000, 1)), file("new.txt", b"new"), dir("sub"), same("sub/same.txt", b"same"), same("z.txt", b"last")])
+        };
+        f(&mut v);
+        c.vault.write_index(id, &v, true);
+    };
+    let sha = "ab".repeat(32);
+    let c = changes();
+    edit(&c, ID2, &|v| v["base"]["sha256"] = json!(sha));
+    not(&c, "another SHA-256");
+    let (code, out, to) = c.restore(&["--partial"]);
+    assert_eq!(code, 5, "{out}");
+    whole(&to);
+    edit(&c, ID2, &|v| v["base"]["size"] = json!(17));
+    not(&c, "another size in the record");
+
+    // The files of another complete copy under its name.
+    let c = changes();
+    fs::copy(c.bba(ID0), c.bba(ID1)).unwrap();
+    fs::copy(c.bbs(ID0), c.bbs(ID1)).unwrap();
+    not(&c, "another copy");
+    let (code, out, to) = c.restore(&["--partial"]);
+    assert_eq!(code, 5, "{out}");
+    assert_eq!(tree(&to), OWN);
+    assert!(out.contains(&format!("Documents/z.txt: not restored (it is not in the complete copy {ID1})")), "{out}");
+
+    // Its record fits, but its index says it is another version.
+    let c = changes();
+    let other = c.vault.base_of(ID0);
+    edit(&c, ID2, &|v| {
+        v["base"]["size"] = other["size"].clone();
+        v["base"]["sha256"] = other["sha256"].clone();
+        v["entries"] = json!([{"r":0,"p":"","k":"d"}, {"r":0,"p":"a.txt","k":"f","s":6,"u":true,"h":file_entry("a.txt", b"oldest")["h"]}]);
+    });
+    fs::copy(c.bba(ID0), c.bba(ID1)).unwrap();
+    fs::copy(c.bbs(ID0), c.bbs(ID1)).unwrap();
+    not(&c, "the index of another version");
+
+    // The same archive, and an index that says it needs a complete copy itself.
+    let c = changes();
+    edit(&c, ID1, &|v| {
+        v["v"] = json!(2);
+        v["layout"] = json!("changes");
+        v["base"] = c.vault.base_of(ID0);
+    });
+    not(&c, "not a complete copy");
+
+    for (what, f) in [
+        ("another root path", (&|v: &mut serde_json::Value| v["roots"][0]["path"] = json!("/Users/alex/Desktop")) as &dyn Fn(&mut serde_json::Value)),
+        ("another root name", &|v| v["roots"][0]["name"] = json!("Papers")),
+        ("one more root", &|v| v["roots"].as_array_mut().unwrap().push(json!({"id":1,"path":"/x","name":"x"}))),
+        ("a marked file that is not there", &|v| v["entries"][6]["p"] = json!("y.txt")),
+        ("another hash", &|v| v["entries"][6]["h"] = json!(sha)),
+        ("another size of the file", &|v| v["entries"][6]["s"] = json!(5)),
+        ("a copy marked as incomplete", &|v| v["entries"][6]["c"] = json!(true)),
+        ("a file without content", &|v| { v["entries"][6].as_object_mut().unwrap().remove("h"); }),
+        ("a folder", &|v| v["entries"][6] = json!({"r":0,"p":"z.txt","k":"d"})),
+        ("no roots", &|v| { v["roots"] = json!([]); v["entries"] = json!([]) }),
+    ] {
+        let c = changes();
+        edit(&c, ID1, f);
+        not(&c, what);
+        // The files of the own archive need nothing from it.
+        let (code, out, to) = c.restore(&["--path", "Documents/a.txt"]);
+        assert_eq!(code, 0, "{what}: {out}");
+        assert_eq!(tree(&to), ["Documents", "Documents/a.txt"]);
+    }
+}
+
+/// Swapped for another archive of the same vault (every archive has the same key) with the same
+/// size: the bytes never pass for the files that were asked for, with the index or by name.
+#[test]
+fn a_swapped_archive_never_gives_wrong_content() {
+    let c = case(3);
+    let (one, two) = (noise(5000, 1), noise(5000, 2));
+    c.vault.v2_version(ID1, &[file("a.txt", &one), file("b.txt", b"b")]);
+    c.vault.changes_version(ID3, ID1, &[same("a.txt", &one), same("b.txt", b"b"), file("c.txt", b"c")]);
+    let size = fs::metadata(c.bba(ID1)).unwrap().len();
+    c.vault.v2_version(ID2, &[file("a.txt", &two), file("b.txt", b"b")]);
+    assert_eq!(fs::metadata(c.bba(ID2)).unwrap().len(), size, "the same size");
+    fs::copy(c.bba(ID2), c.bba(ID1)).unwrap();
+    for by_name in [false, true] {
+        if by_name {
+            fs::remove_file(c.bbs(ID1)).unwrap();
+        }
+        let (code, out, to) = c.restore(&["--partial"]);
+        assert_eq!(code, 5, "{out}");
+        assert!(out.contains("Documents/a.txt: its content does not match its SHA-256"), "{out}");
+        assert_eq!(tree(&to), ["Documents", "Documents/b.txt", "Documents/c.txt"]);
+    }
+}
+
+#[test]
+fn damage_in_the_middle_of_the_complete_copy() {
+    let c = changes();
+    let n = fs::metadata(c.bba(ID1)).unwrap().len() as usize;
+    flip(&c.bba(ID1), n - 40);
+    let (code, out, to) = c.restore(&[]);
+    assert_eq!(code, 5, "{out}");
+    assert!(out.contains(&format!("Damage: The archive {} of the complete copy {ID1} is damaged at \"Documents/", bbrestore::error::display(&c.bba(ID1)))), "{out}");
+    assert!(out.contains("Documents/z.txt: not restored (the archive is damaged at or before it)"), "{out}");
+    // Everything of the own archive is there, and nothing unfinished.
+    let got = tree(&to);
+    assert!(OWN.iter().all(|p| got.contains(&p.to_string())) && !got.contains(&"Documents/z.txt".into()) && got.iter().all(|p| !p.contains(".bbrestore-")), "{got:?}");
+    c.verify(5, &format!("The complete copy {ID1}: The archive"));
+
+    // Damage in the own archive does not stop the complete copy.
+    let c = changes();
+    let n = fs::metadata(c.bba(ID2)).unwrap().len() as usize;
+    flip(&c.bba(ID2), n - 40);
+    let (code, out, to) = c.restore(&[]);
+    assert_eq!(code, 5, "{out}");
+    assert!(out.contains("Documents/a.txt: not restored") && out.contains("Documents/new.txt: not restored"), "{out}");
+    let got = tree(&to);
+    assert!(["Documents/b-big.bin", "Documents/sub/same.txt", "Documents/z.txt"].iter().all(|p| got.contains(&p.to_string())), "{got:?}");
+    // And in both: two lines.
+    let n = fs::metadata(c.bba(ID1)).unwrap().len() as usize;
+    flip(&c.bba(ID1), n - 40);
+    let (_, out, _) = c.restore(&[]);
+    assert_eq!(out.matches("Damage: The archive").count(), 2, "{out}");
+}
+
+#[test]
+fn the_own_archive_missing_or_of_another_size() {
+    let c = changes();
+    let full = fs::read(c.bba(ID2)).unwrap();
+    fs::write(c.bba(ID2), &full[..full.len() - 1]).unwrap();
+    c.refused(&[], 5, &["The archive for this version (", "is damaged or not complete", &format!("add --version {ID1}"), PARTIAL]);
+    fs::remove_file(c.bba(ID2)).unwrap();
+    let missing = ["The archive for this version (", "is not in the backup folder", &format!("add --version {ID1}")];
+    assert!(c.refused(&[], 4, &missing).contains(PARTIAL));
+    let l = run(&["list", s(&c.vault.dir)]);
+    assert!(stdout(&l).contains(&format!("(only what changed since {ID1})  (archive missing)")), "{}", stdout(&l));
+    let (code, out, to) = c.restore(&["--partial"]);
+    assert_eq!(code, 5, "{out}");
+    assert_eq!(tree(&to), ["Documents", "Documents/b-big.bin", "Documents/sub", "Documents/sub/same.txt", "Documents/z.txt"]);
+    assert!(out.contains("2 files could not be restored: the archive for this version is missing or damaged\n  Documents/a.txt\n  Documents/new.txt"), "{out}");
+    // A complete copy has nothing else to restore from: --partial is refused as before.
+    let c = case(2);
+    c.vault.v2_version(ID1, &[file("a.txt", b"a")]);
+    fs::remove_file(c.bba(ID1)).unwrap();
+    assert!(!c.refused(&["--partial"], 4, &["is not in the backup folder"]).contains(PARTIAL));
+}
+
+#[test]
+fn only_what_the_selection_needs_is_opened() {
+    let c = changes();
+    let (own, copy) = (["--path", "Documents/a.txt"], ["--path", "Documents/z.txt"]);
+    let away = c.root.join("away");
+    fs::rename(c.bba(ID1), &away).unwrap();
+    let (code, out, to) = c.restore(&own);
+    assert_eq!(code, 0, "{out}");
+    assert_eq!(fs::read(to.join("Documents/a.txt")).unwrap(), b"edited");
+    c.refused(&copy, 4, &[ONLY]);
+    fs::rename(&away, c.bba(ID1)).unwrap();
+    fs::remove_file(c.bba(ID2)).unwrap();
+    let (code, out, to) = c.restore(&copy);
+    assert_eq!(code, 0, "{out}");
+    assert_eq!(fs::read(to.join("Documents/z.txt")).unwrap(), b"last");
+    c.refused(&own, 4, &["The archive for this version"]);
+}
+
+#[test]
+fn indexes_that_break_the_rules_of_a_changes_version() {
+    let c = changes();
+    let good = c.vault.changes_version(ID2, ID1, &[file("a.txt", b"edited"), same("z.txt", b"last"), dir("sub")]);
+    let complete = c.vault.v2_version(ID3, &[file("a.txt", b"a"), dir("sub")]);
+    type Edit<'a> = &'a dyn Fn(&mut serde_json::Value);
+    let check = |id: &str, v: &serde_json::Value, f: Edit, text: &str| {
+        let mut v = v.clone();
+        f(&mut v);
+        c.vault.write_index(id, &v, true);
+        for args in [vec!["files", s(&c.vault.dir), "--version", id], vec!["verify", s(&c.vault.dir), "--version", id]] {
+            let o = run(&args);
+            assert_eq!(o.status.code(), Some(5), "{text}: {}{}", stdout(&o), stderr(&o));
+            assert!(stderr(&o).contains(text), "{text}: {}", stderr(&o));
+        }
+    };
+    let refused = "it names a complete copy this reader refuses";
+    for id in [ID2, ID3, "../20260925T150000Z-00000001", "20260925T150000Z-0000000G", ""] {
+        check(ID2, &good, &|v| v["base"]["snapshot_id"] = json!(id), refused);
+    }
+    check(ID2, &good, &|v| v["base"]["sha256"] = json!("AB".repeat(32)), "the checksum of the complete copy it names is not valid");
+    check(ID2, &good, &|v| v["base"]["size"] = json!("1"), "is damaged");
+    let fit = "do not fit together";
+    check(ID2, &good, &|v| { v.as_object_mut().unwrap().remove("base"); }, fit);
+    check(ID2, &good, &|v| v["v"] = json!(1), fit);
+    check(ID2, &good, &|v| v["layout"] = json!("archive"), fit);
+    check(ID2, &good, &|v| v["layout"] = json!("other"), "it is not an archive index");
+    check(ID3, &complete, &|v| v["v"] = json!(2), fit);
+    check(ID3, &complete, &|v| v["base"] = c.vault.base_of(ID1), fit);
+    check(ID3, &complete, &|v| v["v"] = json!(0), "format version 0");
+    // The index of one version under the name of another (and one that states no id).
+    check(ID3, &good, &|_| {}, "it is the index of another version");
+    check(ID2, &good, &|v| { v.as_object_mut().unwrap().remove("snapshot_id"); }, "it has no version id");
+    let mark = "an entry is marked as unchanged where that is not allowed";
+    check(ID3, &complete, &|v| v["entries"][1]["u"] = json!(true), mark);
+    check(ID2, &good, &|v| v["entries"][3]["u"] = json!(true), mark);
+    check(ID2, &good, &|v| { v["entries"][2].as_object_mut().unwrap().remove("h"); }, mark);
+    check(ID2, &good, &|v| v["entries"][2]["c"] = json!(true), mark);
+    check(ID2, &good, &|v| v["entries"][2]["u"] = json!(false), mark);
+    check(ID2, &good, &|v| { v["entries"][2].as_object_mut().unwrap().remove("s"); }, "a file entry has no size");
+    // In a version 1 backup.
+    let c1 = case(1);
+    let mut v = good.clone();
+    v["entries"] = json!([]);
+    c1.vault.write_index(ID2, &v, true);
+    let o = run(&["files", s(&c1.vault.dir), "--version", ID2]);
+    assert_eq!(o.status.code(), Some(5), "{}", stderr(&o));
+    assert!(stderr(&o).contains("an archive index inside a version 1 backup"), "{}", stderr(&o));
+    // Unedited, it is fine.
+    c.vault.write_index(ID2, &good, true);
+    c.verify(0, "OK: 2 files");
+}
+
+/// A complete copy whose index and archive list one path twice: the wanted files after it still
+/// arrive, and one that a version lists twice (equal entries) is one file, not damage.
+#[test]
+fn a_path_listed_twice() {
+    let c = case(3);
+    c.vault.v2_version(ID1, &[file("a.txt", b"one"), file("a.txt", b"two"), file("a.txt", b"two"), file("z.txt", b"last")]);
+    c.vault.changes_version(ID2, ID1, &[same("a.txt", b"two"), same("z.txt", b"last")]);
+    for by_name in [false, true] {
+        if by_name {
+            fs::remove_file(c.bbs(ID1)).unwrap();
+        }
+        let (code, out, to) = c.restore(&["--partial"]);
+        assert_eq!(fs::read(to.join("Documents/z.txt")).unwrap(), b"last", "{out}");
+        if by_name {
+            // By name alone the first one of the right size is taken, and its hash is wrong.
+            assert_eq!(code, 5, "{out}");
+            assert!(out.contains("Documents/a.txt: its content does not match its SHA-256"), "{out}");
+        } else {
+            assert_eq!(code, 0, "{out}");
+            assert_eq!(fs::read(to.join("Documents/a.txt")).unwrap(), b"two");
+            assert_eq!(tree(&to), ["Documents", "Documents/a.txt", "Documents/z.txt"]);
+        }
+    }
+
+    let c = case(3);
+    c.vault.v2_version(ID1, &[file("a.txt", b"one"), file("z.txt", b"last")]);
+    let mut later = file_entry("a.txt", b"one");
+    later["u"] = json!(true);
+    later["m"] = json!(1758812999000i64);
+    c.vault.changes_version(ID2, ID1, &[same("a.txt", b"one"), Item::Raw(later), same("z.txt", b"last")]);
+    for more in [&[][..], &["--path", "Documents"]] {
+        let (code, out, to) = c.restore(more);
+        assert_eq!(code, 0, "{out}");
+        assert!(out.contains("Files:    2 (7 B)") && !out.contains("not restored") && !out.contains("damage"), "{out}");
+        assert_eq!(tree(&to), ["Documents", "Documents/a.txt", "Documents/z.txt"]);
+        assert_eq!(fs::read(to.join("Documents/a.txt")).unwrap(), b"one");
+        // The time is that of the entry listed last.
+        let t = filetime::FileTime::from_last_modification_time(&fs::metadata(to.join("Documents/a.txt")).unwrap());
+        assert_eq!(t.unix_seconds(), 1758812999);
+    }
+    c.verify(0, "OK: 2 files (7 B)");
+    let o = run(&["files", s(&c.vault.dir)]);
+    assert!(stdout(&o).contains("2 files (7 B)"), "{}", stdout(&o));
+    // By name, without the index of the complete copy: only that index is reported.
+    fs::remove_file(c.bbs(ID1)).unwrap();
+    let (code, out, to) = c.restore(&["--partial"]);
+    assert_eq!(code, 5, "{out}");
+    assert!(!out.contains("not restored"), "{out}");
+    assert_eq!(tree(&to), ["Documents", "Documents/a.txt", "Documents/z.txt"]);
+}
+
+/// Two different entries of one path: both files are kept, without a word of damage, whichever
+/// archive they are in, and `verify` counts the same files.
+#[test]
+fn two_different_entries_of_one_path_keep_both_files() {
+    let c = case(3);
+    let check = |a: &[u8], restored: &[u8]| {
+        let (code, out, to) = c.restore(&[]);
+        assert_eq!(code, 0, "{out}");
+        assert!(out.contains("Files:    3 (10 B)") && !out.contains("not restored") && !out.contains("damage"), "{out}");
+        assert_eq!(tree(&to), ["Documents", "Documents/a (restored).txt", "Documents/a.txt", "Documents/z.txt"]);
+        assert_eq!(fs::read(to.join("Documents/a.txt")).unwrap(), a);
+        assert_eq!(fs::read(to.join("Documents/a (restored).txt")).unwrap(), restored);
+        c.verify(0, "OK: 3 files (10 B)");
+    };
+    // The old one is in the complete copy, the new one in the version's own archive (read first).
+    c.vault.v2_version(ID1, &[file("a.txt", b"old"), file("z.txt", b"last")]);
+    c.vault.changes_version(ID2, ID1, &[same("a.txt", b"old"), file("a.txt", b"new"), same("z.txt", b"last")]);
+    check(b"new", b"old");
+    // The same content in both places is two entries as well.
+    c.vault.changes_version(ID2, ID1, &[same("a.txt", b"old"), file("a.txt", b"old"), same("z.txt", b"last")]);
+    check(b"old", b"old");
+    // Both in the complete copy, both marked.
+    c.vault.v2_version(ID1, &[file("a.txt", b"one"), file("a.txt", b"two"), file("z.txt", b"last")]);
+    c.vault.changes_version(ID2, ID1, &[same("a.txt", b"one"), same("a.txt", b"two"), same("z.txt", b"last")]);
+    check(b"one", b"two");
+    // Both in the version's own archive.
+    c.vault.changes_version(ID2, ID1, &[file("a.txt", b"one"), file("a.txt", b"two"), same("z.txt", b"last")]);
+    check(b"one", b"two");
+    // And with the same content: only marked entries count as one.
+    c.vault.changes_version(ID2, ID1, &[file("a.txt", b"one"), file("a.txt", b"one"), same("z.txt", b"last")]);
+    check(b"one", b"one");
+}
+
+/// Sizes an index states can be forged: their totals stop at the largest number.
+#[test]
+fn forged_sizes_do_not_wrap_the_totals() {
+    // Two of these add up to one more than the largest number.
+    const HALF: u64 = 1 << 63;
+    let huge = |p: &str, d: &[u8], c: &Case| {
+        let (_, b) = c.vault.write_blob(d);
+        let mut v = file_entry(p, d);
+        v["s"] = json!(HALF);
+        v["b"] = json!(b);
+        Item::Raw(v)
+    };
+    // Version 1 checks the content of a file by its hash alone, so these are restored.
+    let c = case(1);
+    c.vault.v1_version(ID2, &[huge("a.txt", b"a", &c), huge("b.txt", b"b", &c)]);
+    let size = bbrestore::text::bytes(u64::MAX);
+    let most = format!("2 files ({size})");
+    let (code, out, _) = c.restore(&[]);
+    assert!(code == 0 && out.contains(&format!("Files:    2 ({size})")), "{out}");
+    c.verify(0, &format!("OK: {most}"));
+    let o = run(&["files", s(&c.vault.dir)]);
+    assert!(o.status.code() == Some(0) && stdout(&o).contains(&most), "{}{}", stdout(&o), stderr(&o));
+
+    // In a changes version the sizes are found to be wrong: a clean message, not a crash.
+    let c = changes();
+    let mut v = c.vault.changes_version(ID2, ID1, &[file("a.txt", b"edited"), file("n.txt", b"n"), same("z.txt", b"last")]);
+    v["entries"][1]["s"] = json!(HALF);
+    v["entries"][2]["s"] = json!(HALF);
+    c.vault.write_index(ID2, &v, true);
+    let (code, out, _) = c.restore(&[]);
+    assert!(code == 5 && out.contains("Damage: The archive"), "{out}");
+    c.verify(5, "The archive");
+}
+
+/// The disk does not let the tool read a file: exit code 1, and no word of damage.
+#[cfg(unix)]
+#[test]
+fn a_file_that_cannot_be_read_is_not_called_damaged() {
+    use std::os::unix::fs::PermissionsExt;
+    let c = changes();
+    for p in [c.bbs(ID1), c.bba(ID1), c.bba(ID2)] {
+        fs::set_permissions(&p, fs::Permissions::from_mode(0o000)).unwrap();
+        if fs::File::open(&p).is_ok() {
+            return; // root reads everything
+        }
+        let out = c.refused(&[], 1, &["permission denied", PARTIAL]);
+        assert!(!out.contains("damaged") && !out.contains("not in the backup folder"), "{out}");
+        assert!(!out.contains(&format!("--version {ID1}")) || p == c.bba(ID2), "{out}");
+        let (code, out, to) = c.restore(&["--partial"]);
+        assert_eq!(code, 5, "{out}");
+        assert!(!out.contains("missing or damaged"), "{out}");
+        if p == c.bbs(ID1) {
+            whole(&to);
+        } else {
+            assert!(out.contains("could not be read\n  Documents/"), "{out}");
+        }
+        fs::set_permissions(&p, fs::Permissions::from_mode(0o644)).unwrap();
+    }
+}
+
+/// The hint never names a version that needs what was just found unusable, nor one whose own
+/// complete copy is not whole.
+#[test]
+fn the_hint_never_names_a_version_on_the_same_bad_complete_copy() {
+    const ID4: &str = "20260928T150000Z-00000004";
+    const ID5: &str = "20260929T150000Z-00000005";
+    let c = changes();
+    c.vault.changes_version(ID3, ID1, &[same("z.txt", b"last")]);
+    c.vault.changes_version(ID4, ID0, &[same("a.txt", b"oldest")]);
+    c.vault.changes_version(ID5, ID1, &[same("z.txt", b"last"), file("n.txt", b"n")]);
+    // A bad header, the right size: only opening it shows that.
+    flip(&c.bba(ID1), 0);
+    c.refused(&["--version", ID5], 5, &[ONLY, &format!("add --version {ID4}")]);
+    c.refused(&["--version", ID3], 5, &[ONLY, &format!("add --version {ID0}")]);
+    // ID4 is not offered when its own complete copy is short, has lost its index or is another.
+    let (bba, bbs) = (fs::read(c.bba(ID0)).unwrap(), fs::read(c.bbs(ID0)).unwrap());
+    fs::write(c.bba(ID0), &bba[1..]).unwrap();
+    c.refused(&["--version", ID5], 5, &["No older version in the folder can be restored now."]);
+    fs::write(c.bba(ID0), &bba).unwrap();
+    fs::remove_file(c.bbs(ID0)).unwrap();
+    c.refused(&["--version", ID5], 5, &["No older version in the folder can be restored now."]);
+    fs::write(c.bbs(ID0), &bbs).unwrap();
+    c.refused(&["--version", ID5], 5, &[&format!("add --version {ID4}")]);
+    let v = c.vault.v2_version(ID0, &[file("a.txt", b"oldesT")]);
+    assert_eq!(v["archive"]["size"], json!(bba.len()), "another copy of the same size");
+    c.refused(&["--version", ID5], 5, &[&format!("add --version {ID0}")]);
 }

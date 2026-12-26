@@ -1,10 +1,10 @@
 [package]
 name = "backupbase-restore"
-version = "0.1.4"
+version = "0.2.0"
 edition = "2021"
 rust-version = "1.85"
 license = "MIT"
-description = "Open-source command-line restore tool for Backup Base backups (vault format versions 1 and 2)"
+description = "Open-source command-line restore tool for Backup Base backups (vault format versions 1, 2 and 3)"
 readme = "README.md"
 publish = false
 

@@ -1,5 +1,5 @@
-//! Reading stored file contents: v1 `.bbk` blobs, and one pass over a v2 `.bba` archive
-//! checked entry by entry against its index.
+//! Reading stored file contents: v1 `.bbk` blobs, and one pass over a `.bba` archive
+//! checked entry by entry against its index (or, for `--partial`, read by name).
 
 use std::fs::File;
 use std::io::{self, BufReader, Read, Write};
@@ -12,6 +12,29 @@ use crate::error::{corrupt, display, from_read, invalid, not_found, Result};
 use crate::stream::{self, Decryptor, Hashing, Zstd};
 use crate::tar::{TarHeader, TarReader};
 use crate::vault::{Entry, Index, Keys, VaultHeader};
+
+#[cfg(test)]
+thread_local! {
+    /// Unit tests: reading the archive with this file name fails after this many bytes.
+    pub static READ_FAULT: std::cell::RefCell<Option<(String, u64)>> = const { std::cell::RefCell::new(None) };
+}
+
+/// The bytes of an archive file.
+fn archive_reader(f: File, _path: &Path) -> Box<dyn Read> {
+    #[cfg(test)]
+    if let Some((name, n)) = READ_FAULT.with(|x| x.borrow().clone()) {
+        if _path.file_name().is_some_and(|p| p == name.as_str()) {
+            struct Broken;
+            impl Read for Broken {
+                fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+                    Err(io::ErrorKind::TimedOut.into())
+                }
+            }
+            return Box::new(f.take(n).chain(Broken));
+        }
+    }
+    Box::new(f)
+}
 
 /// Opens a file of the backup only when it is a regular file: a FIFO or device planted in the
 /// synced folder would otherwise make the open wait forever. Anything else counts as damage.
@@ -55,7 +78,7 @@ pub fn read_blob(h: &VaultHeader, keys: &Keys, id: &str, out: &mut dyn Write, mu
     Ok((hasher.finalize().into(), total))
 }
 
-type ArchiveStack = TarReader<Zstd<Decryptor<Hashing<BufReader<File>>>>>;
+type ArchiveStack = TarReader<Zstd<Decryptor<Hashing<BufReader<Box<dyn Read>>>>>>;
 
 /// The tar entry name an index entry must have: `r<root>/<p>`, `/` after folders.
 pub fn tar_name(e: &Entry) -> String {
@@ -66,9 +89,10 @@ pub fn tar_name(e: &Entry) -> String {
     }
 }
 
-/// Whether an index entry has a tar entry (folders, links, files with content).
+/// Whether an index entry has a tar entry in its version's own archive (folders, links, files
+/// with content that is not in the complete copy the version needs).
 pub fn in_archive(e: &Entry) -> bool {
-    e.is_dir() || e.is_link() || e.stored()
+    e.is_dir() || e.is_link() || (e.stored() && !e.in_base())
 }
 
 pub struct ArchiveCursor {
@@ -84,22 +108,32 @@ impl ArchiveCursor {
     pub fn open(h: &VaultHeader, keys: &Keys, idx: &Index) -> Result<ArchiveCursor> {
         let a = idx.archive.as_ref().ok_or_else(|| corrupt("The version index names no archive."))?;
         let path = h.index_dir().join(&a.file);
-        let f = open_regular(&path).map_err(|e| match e.kind() {
+        Self::open_file(path.clone(), keys, a.size, &a.sha256).map_err(|e| match e.kind() {
             io::ErrorKind::NotFound => not_found(format!(
                 "The archive for this version ({}) is not in the backup folder. If the folder is still syncing, wait for it to finish, then try again.",
                 display(&path)
             )),
             _ => from_read(e, "the archive", &path),
-        })?;
+        })
+    }
+
+    /// Opens an archive file that should have this size and SHA-256 (checked by the caller).
+    pub fn open_file(path: PathBuf, keys: &Keys, expected_size: u64, sha256: &str) -> io::Result<ArchiveCursor> {
+        let f = open_regular(&path)?;
         let file_size = f.metadata().map(|m| m.len()).unwrap_or(0);
-        let (_, dec) = Decryptor::new(Hashing::new(BufReader::with_capacity(1 << 20, f)), &keys.data, stream::KIND_ARCHIVE).map_err(|e| from_read(e, "the archive", &path))?;
+        let (_, dec) = Decryptor::new(Hashing::new(BufReader::with_capacity(1 << 20, archive_reader(f, &path))), &keys.data, stream::KIND_ARCHIVE)?;
         let tar = TarReader::new(Zstd::new(dec, stream::MAX_WINDOW_ARCHIVE));
-        let expected_sha = crypto::unhex::<32>(&a.sha256).unwrap_or([0; 32]);
-        Ok(ArchiveCursor { tar, path, expected_size: a.size, expected_sha, file_size })
+        let expected_sha = crypto::unhex::<32>(sha256).unwrap_or([0; 32]);
+        Ok(ArchiveCursor { tar, path, expected_size, expected_sha, file_size })
     }
 
     pub fn size_matches(&self) -> bool {
         self.file_size == self.expected_size
+    }
+
+    /// The next tar entry, whatever it is; None at the end of the archive.
+    pub fn next_any(&mut self) -> io::Result<Option<TarHeader>> {
+        self.tar.next_entry()
     }
 
     /// Reads the next tar entry and checks it against the index entry expected next.

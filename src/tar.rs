@@ -1,4 +1,4 @@
-//! A reader for the restricted POSIX tar stream inside a v2 archive (FORMAT.md "The archive"):
+//! A reader for the restricted POSIX tar stream inside an archive (FORMAT.md "The archive"):
 //! ustar headers with checked checksums, pax `x` headers for long or non-ASCII names, large
 //! sizes and out-of-range times, entry types 0, 2 and 5 only, and two zero blocks at the end.
 
@@ -225,9 +225,10 @@ impl<R: Read> TarReader<R> {
             if n < k {
                 return Err(invalid("the archive ends too early"));
             }
+            // Counted before it is written: after a failed write the next entry is still found.
+            self.pending -= n as u64;
             h.update(&buf[..n]);
             out.write_all(&buf[..n])?;
-            self.pending -= n as u64;
             on_bytes(n as u64);
         }
         let p = self.pad;
@@ -248,4 +249,33 @@ impl<R: Read> TarReader<R> {
 
 fn pad(size: u64) -> u64 {
     (BLOCK as u64 - size % BLOCK as u64) % BLOCK as u64
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct Fails;
+    impl Write for Fails {
+        fn write(&mut self, _: &[u8]) -> io::Result<usize> {
+            Err(io::ErrorKind::StorageFull.into())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// A file that cannot be written (the disk is full) is no damage of the archive: the entry
+    /// after it is still found.
+    #[test]
+    fn a_failed_write_does_not_lose_the_place() {
+        let mut t = bbrestore::test_common::TarW::default();
+        t.file("r0/a", &[7u8; 200_000]);
+        t.file("r0/b", b"b");
+        let tar = t.finish();
+        let mut r = TarReader::new(&tar[..]);
+        assert_eq!(r.next_entry().unwrap().unwrap().name, "r0/a");
+        assert_eq!(r.copy_data(&mut Fails, |_| {}).unwrap_err().kind(), io::ErrorKind::StorageFull);
+        assert_eq!(r.next_entry().unwrap().unwrap().name, "r0/b");
+    }
 }

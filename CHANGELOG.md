@@ -1,5 +1,21 @@
 # Changelog
 
+## 0.2.0 (2026-12-26)
+
+- Reads backups that save only what changed (format version 3, Backup Base 2.1 and later). Most versions of such a backup hold only the files that changed since the last complete copy. `list`, `files`, `restore` and `verify` work with them as with any other version.
+- To restore such a version, the tool also needs the complete copy it was made from: the `.bba` and `.bbs` files of both versions, which are all in the backup's `archives` folder. Keep and copy the whole backup folder. `list` shows which complete copy a version needs, and whether it is missing.
+- Before `restore` writes anything, it checks that what the chosen files need is there, that the archives of such a version have the recorded size, that the indexes can be read, and that the complete copy is the one the version was made from. When something is missing (exit code 4) or another check fails (exit code 5, or 1 when the disk or a permission keeps the tool from reading a file), nothing is restored. The message says what is wrong, and names an older version that can be restored now, when there is one. Damage inside an archive is found only while it is read: the files before it are restored, the rest is listed, and the exit code is 5.
+- New option `restore --partial`: restores the files that are in the folder when part of the version is missing or damaged, and reports the rest (exit code 5).
+- `verify` checks a version that holds only what changed together with the complete copy it needs. With `--all`, each complete copy is read once.
+- Versions 0.1.1 to 0.1.4 of this tool, and Backup Base before 2.1, cannot open a backup once it has saved only what changed, not even its complete copies: they say it was made by a newer version (exit code 4 in this tool) and change nothing. Other backups in the same folder still work with them.
+- When a version that holds only what changed lists a file of its complete copy twice (same path, size and content), the file is restored and counted once, and this is not reported as damage. Any other two files listed under one path are both restored, one of them under another name.
+- Backups that always save a complete copy are restored in the same way as before. These details changed for them too:
+  - An index in `archives` whose `snapshot_id` is missing or is not its file name is refused as damaged (exit code 5). Version 0.1.4 did not check that. The other new rules for an index are in FORMAT.md, "What a reader checks and refuses".
+  - A read error part way through an archive (a disk or network problem) is reported as "could not be read", and `restore` then ends with exit code 1. Before, it was called damage, with exit code 5. `verify` uses the new words too, and its exit code stays 5.
+  - When a file cannot be written (for example because the disk is full), the archive is no longer reported as damaged at the next file: the restore goes on with it.
+  - Totals of file sizes stop at the largest possible number when an index states impossible sizes, instead of starting again at 0.
+- FORMAT.md: the new section "Format v3: versions that hold only what changed".
+
 ## 0.1.4 (2026-12-25)
 
 - A version whose index says a newer format than this tool knows is refused (exit code 4), with the Backup Base version that made it, instead of being read by guesswork or called damaged. No released Backup Base writes one. An index that belongs to another backup is refused as damage.

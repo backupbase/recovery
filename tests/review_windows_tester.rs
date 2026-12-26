@@ -233,6 +233,78 @@ fn ctrl_c_removes_the_file_being_written() {
     assert_eq!(fs::read(docs.join("a.txt")).unwrap(), b"small file restored first");
 }
 
+/// An archive with one 4 GiB file of zeros between two small ones, stored as a tiny file.
+#[cfg(unix)]
+fn big_archive(vault: &TestVault, names: [&str; 3]) -> (u64, Vec<u8>) {
+    let (size, block) = (4u64 << 30, 128u32 << 10);
+    let [a, b, c] = names.map(|n| format!("r0/{n}"));
+    let mut head = TarW::default();
+    head.dir("r0/");
+    head.file(&a, b"first");
+    head.raw_header(&b, b'0', size, "", 0o644);
+    let mut tail = TarW::default();
+    tail.file(&c, b"last");
+    // A zstd frame: the start as it is, the zeros as RLE blocks, the end as it is.
+    let mut z = vec![0x28, 0xB5, 0x2F, 0xFD, 0x00, 0x38];
+    let mut add = |last: u32, kind: u32, len: u32, data: &[u8]| {
+        z.extend_from_slice(&(last | (kind << 1) | (len << 3)).to_le_bytes()[..3]);
+        z.extend_from_slice(data);
+    };
+    add(0, 0, head.buf.len() as u32, &head.buf);
+    for _ in 0..size / block as u64 {
+        add(0, 1, block, &[0]);
+    }
+    let tail = tail.finish();
+    add(1, 0, tail.len() as u32, &tail);
+    (size, encrypt(&vault.k_data, 3, true, 16, [6; 24], &z))
+}
+
+/// Ctrl+C in each of the two passes of a version with only what changed: the file being written
+/// is removed, what is complete stays, and nothing after it is done.
+#[cfg(unix)]
+#[test]
+fn ctrl_c_in_each_pass_of_a_version_with_only_what_changed() {
+    use serde_json::json;
+    use std::process::{Command, Stdio};
+
+    // (The last case: the big file is the last one wanted.)
+    for (own_pass, last) in [(true, false), (false, false), (false, true)] {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(tmp.path()).unwrap();
+        let vault = TestVault::create(&root.join("dest").join("Documents"), 3);
+        let (size, archive) = big_archive(&vault, ["a.txt", "b.bin", "c.txt"]);
+        // (The hash is not the right one: the file can only be stopped or refused.)
+        let mut big = file_entry("b.bin", b"");
+        big["s"] = json!(size);
+        let top = json!({"r":0,"p":"","k":"d","m":1758812400000i64,"mode":493});
+        let mut entries = vec![top.clone(), file_entry("a.txt", b"first"), big, file_entry("c.txt", b"last")];
+        if own_pass {
+            vault.v2_version(ID1, &[file("z.txt", b"z")]);
+            let mut z = file_entry("z.txt", b"z");
+            z["u"] = json!(true);
+            entries.push(z);
+            vault.changes_raw(ID2, vault.base_of(ID1), entries, archive);
+        } else {
+            vault.v2_raw(ID1, entries.clone(), archive);
+            let mut items: Vec<Item> = entries.drain(1..).map(|mut e| {
+                e["u"] = json!(true);
+                Item::Raw(e)
+            }).collect();
+            items.push(file("z.txt", b"z"));
+            vault.changes_version(ID2, ID1, &items);
+        }
+        let to = root.join("out");
+        let child = Command::new(bin()).args(["restore", s(&vault.dir), "--to", s(&to)]).args(if last { &["--path", "Documents/a.txt", "--path", "Documents/b.bin", "--path", "Documents/z.txt"][..] } else { &[] }).env("BB_PASSCODE", PASS).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+        ctrl_c_while_writing(&to.join("Documents"), child.id());
+        let o = child.wait_with_output().unwrap();
+        assert_eq!(o.status.code(), Some(130), "{}{}", stdout(&o), stderr(&o));
+        let (done, n) = if own_pass { (vec!["Documents/a.txt"], 1) } else { (vec!["Documents/a.txt", "Documents/z.txt"], 2) };
+        assert_eq!(files(&to), done, "own pass: {own_pass}");
+        let all = if last { 3 } else { 4 };
+        assert!(stderr(&o).contains(&format!("Stopped: {n} of {all} files restored. Files already restored are complete.")), "{}", stderr(&o));
+    }
+}
+
 /// Ctrl+C that was ignored when the tool started (nohup, a background job) stays ignored.
 #[cfg(unix)]
 #[test]

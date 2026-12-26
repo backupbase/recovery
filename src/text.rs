@@ -12,6 +12,11 @@ pub fn thousands(n: u64) -> String {
     out
 }
 
+/// The sum of sizes that an index states: a forged one stops at the largest number.
+pub fn total(sizes: impl Iterator<Item = u64>) -> u64 {
+    sizes.fold(0, u64::saturating_add)
+}
+
 pub fn bytes(n: u64) -> String {
     const UNITS: [&str; 5] = ["KB", "MB", "GB", "TB", "PB"];
     if n < 1000 {
@@ -99,6 +104,8 @@ mod tests {
         assert_eq!(thousands(1234567), "1,234,567");
         assert_eq!(bytes(999), "999 B");
         assert_eq!(bytes(1_234_567), "1.2 MB");
+        assert_eq!(total([1, 2].into_iter()), 3);
+        assert_eq!(total([u64::MAX, 2, 3].into_iter()), u64::MAX);
         assert_eq!(utc_ms(0), "1970-01-01 00:00:00");
         assert_eq!(utc_ms(1758812400123), "2025-09-25 15:00:00");
         assert_eq!(utc_ms(-1), "1969-12-31 23:59:59");

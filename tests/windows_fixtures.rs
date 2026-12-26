@@ -93,8 +93,10 @@ fn check(format: &str) {
 
     for ver in m["versions"].as_array().unwrap() {
         let id = ver["backup_id"].as_str().unwrap();
-        let to = std::env::temp_dir().join(format!("bbrestore-winfx-{format}-{id}-{}", std::process::id()));
-        remove(&to);
+        // (In a folder of its own: the tool refuses a target next to a backup, and other tests
+        // may have one directly in the temporary folder at this moment.)
+        let tmp = tempfile::tempdir().unwrap();
+        let to = tmp.path().join("restored");
         let (code, out) = tool(&["restore", v, "--to", to.to_str().unwrap(), "--version", id], PASS);
         assert_eq!(code, 0, "restore {id}: {out}");
         let base = to.join(root);
